@@ -1,0 +1,10 @@
+---
+description: Core architectural guardrails for Raspberry Pi 5 AI apps
+globs: ["**/*.py"]
+---
+
+- Trigger vision/LLM inference on wake events or explicit step states; never stream continuous video to cloud APIs.
+- Keep wake-word callbacks lightweight and non-blocking; dispatch `WakeEvent` to the app flow rather than running I/O inside audio threads.
+- Enforce `FlowStateMachine` allowed transitions and raise `CoreError(INVALID_TRANSITION)` on invalid moves.
+- Persist session state atomically via `SessionStore` (temp write + replace).
+- Keep `pi5_core` free of app-specific prompts, UI code, or VIVITOK / LumaBooth / recipe / tutor logic.

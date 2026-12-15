@@ -1,0 +1,12 @@
+*.jpg
+*.jpeg
+*.png
+*.arw
+*.db
+*.sqlite
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+dist/
+build/
