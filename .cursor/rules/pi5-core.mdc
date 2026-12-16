@@ -3,8 +3,11 @@ description: Core architectural guardrails for Raspberry Pi 5 AI apps
 globs: ["**/*.py"]
 ---
 
+- Consult [System & Application Design](../../docs/blueprint/system-design.md) for platform vision, app behavior, and architectural guardrails.
 - Trigger vision/LLM inference on wake events or explicit step states; never stream continuous video to cloud APIs.
-- Keep wake-word callbacks lightweight and non-blocking; dispatch `WakeEvent` to the app flow rather than running I/O inside audio threads.
+- Keep wake-word callbacks lightweight and non-blocking; publish `WakeEvent` to `EventBus` rather than running I/O inside audio threads.
+- Keep `EventBus` and `FlowStateMachine` separate: `EventBus` only transports signals, while the app flow coordinator validates and executes state transitions via `FlowStateMachine`.
 - Enforce `FlowStateMachine` allowed transitions and raise `CoreError(INVALID_TRANSITION)` on invalid moves.
 - Persist session state atomically via `SessionStore` (temp write + replace).
+- Manage hardware startup and teardown (`camera`, `wake_word`, `speech`) inside `AppRunner` with `try/finally` and signal cleanup (`SIGINT`/`SIGTERM`).
 - Keep `pi5_core` free of app-specific prompts, UI code, or VIVITOK / LumaBooth / recipe / tutor logic.
