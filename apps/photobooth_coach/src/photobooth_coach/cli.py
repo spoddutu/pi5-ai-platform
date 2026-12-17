@@ -5,7 +5,14 @@ import logging
 import uuid
 from pathlib import Path
 
-from pi5_core.audio import WakeWordConfig
+from pi5_core.audio import (
+    RoutedSpeechInput,
+    SpeechInput,
+    SttConfig,
+    VenueCheckResult,
+    WakeWordConfig,
+    check_venue,
+)
 from pi5_core.mocks import (
     MockCameraService,
     MockDisplayAdapter,
@@ -27,6 +34,36 @@ DEFAULT_SESSION_DIR = Path.home() / ".pi5-ai-platform" / "sessions"
 DEFAULT_POSES_DIR = Path.home() / ".pi5-ai-platform" / "poses"
 
 
+def _venue_probe_for_cli(config: SttConfig) -> float:
+    """HTTP HEAD timing against SttConfig.endpoint_url (app-layer network check)."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    if config.endpoint_url is None:
+        raise ValueError("endpoint_url is required for venue probe")
+
+    start = time.perf_counter()
+    request = urllib.request.Request(config.endpoint_url, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=config.cloud_timeout_s) as response:
+            response.read(0)
+    except urllib.error.HTTPError:
+        # Reachable host; latency still meaningful for routing.
+        pass
+    return (time.perf_counter() - start) * 1000.0
+
+
+def _print_venue_summary(result: VenueCheckResult) -> None:
+    print(
+        "Venue check:\n"
+        f"  reachable: {result.reachable}\n"
+        f"  latency_ms: {result.latency_ms}\n"
+        f"  recommended_mode: {result.recommended_mode}\n"
+        f"  reason: {result.reason}"
+    )
+
+
 def build_app_context(
     *,
     session_id: str | None = None,
@@ -35,7 +72,7 @@ def build_app_context(
     camera: MockCameraService | None = None,
     wake_word: MockWakeWordEngine | None = None,
     speech: MockSpeechOutput | None = None,
-    speech_input: MockSpeechInput | None = None,
+    speech_input: SpeechInput | None = None,
     display: MockDisplayAdapter | None = None,
 ) -> AppContext:
     sid = session_id or str(uuid.uuid4())
@@ -55,6 +92,21 @@ def build_app_context(
         ),
         speech_input=speech_input or MockSpeechInput(scripted_turns=["yes", "ready", "done"]),
         display=display or MockDisplayAdapter(),
+    )
+
+
+def _build_routed_speech_input(stt_config: SttConfig) -> RoutedSpeechInput:
+    scripted_turns = ["yes", "ready", "done"]
+    cloud_speech = MockSpeechInput(scripted_turns=list(scripted_turns))
+    local_speech = MockSpeechInput(scripted_turns=list(scripted_turns))
+    health_probe = (
+        (lambda: _venue_probe_for_cli(stt_config)) if stt_config.endpoint_url else None
+    )
+    return RoutedSpeechInput(
+        cloud=cloud_speech,
+        local=local_speech,
+        config=stt_config,
+        health_probe=health_probe,
     )
 
 
@@ -94,7 +146,40 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enable debug logging",
     )
+    parser.add_argument(
+        "--stt-mode",
+        choices=("auto", "cloud", "local"),
+        default="auto",
+        help="STT routing mode (auto prefers cloud when healthy)",
+    )
+    parser.add_argument(
+        "--stt-timeout-s",
+        type=float,
+        default=3.0,
+        help="Cloud STT timeout in seconds before local fallback",
+    )
+    parser.add_argument(
+        "--stt-endpoint-url",
+        default=None,
+        help="Optional cloud STT health-check endpoint URL",
+    )
+    parser.add_argument(
+        "--check-venue",
+        action="store_true",
+        help="Run cloud venue latency check and exit (no booth run loop)",
+    )
     args = parser.parse_args(argv)
+
+    stt_config = SttConfig(
+        mode=args.stt_mode,
+        cloud_timeout_s=args.stt_timeout_s,
+        endpoint_url=args.stt_endpoint_url,
+    )
+
+    if args.check_venue:
+        venue_result = check_venue(stt_config, probe=_venue_probe_for_cli)
+        _print_venue_summary(venue_result)
+        return 0
 
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
@@ -108,12 +193,11 @@ def main(argv: list[str] | None = None) -> int:
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
     analyzer = MockPoseAnalyzer()
     catalog = load_pose_catalog_or_none(args.poses_dir)
-    speech_input = MockSpeechInput(scripted_turns=["yes", "ready", "done"])
     display = MockDisplayAdapter()
     ctx = build_app_context(
         session_dir=args.session_dir,
         wake_word=wake_word,
-        speech_input=speech_input,
+        speech_input=_build_routed_speech_input(stt_config),
         display=display,
     )
     runner = SingleAppRunner(args.lock_file)
