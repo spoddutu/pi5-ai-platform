@@ -19,6 +19,7 @@ class CoreErrorCode(StrEnum):
     STORAGE_ERROR = "storage_error"
     INVALID_TRANSITION = "invalid_transition"
     TIMEOUT = "timeout"
+    RESOURCE_BUSY = "resource_busy"
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,9 @@ class CoreError(Exception):
     message: str
     recoverable: bool = True
     details: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        super().__init__(str(self))
 
     def __str__(self) -> str:
         return f"[{self.code}] {self.message}"
