@@ -6,17 +6,25 @@ import uuid
 from pathlib import Path
 
 from pi5_core.audio import WakeWordConfig
-from pi5_core.mocks import MockCameraService, MockSpeechOutput, MockWakeWordEngine
+from pi5_core.mocks import (
+    MockCameraService,
+    MockDisplayAdapter,
+    MockSpeechInput,
+    MockSpeechOutput,
+    MockWakeWordEngine,
+)
 from pi5_core.runtime import AppContext, InMemoryEventBus, SingleAppRunner
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
 from photobooth_coach.analyzer import MockPoseAnalyzer
 from photobooth_coach.flow import PhotoBoothCoachFlow
+from photobooth_coach.poses import load_pose_catalog_or_none
 from photobooth_coach.states import PhotoBoothState, photobooth_transition_spec
 
 APP_NAME = "photobooth_coach"
 DEFAULT_LOCK = Path.home() / ".pi5-ai-platform" / "photobooth_coach.lock"
 DEFAULT_SESSION_DIR = Path.home() / ".pi5-ai-platform" / "sessions"
+DEFAULT_POSES_DIR = Path.home() / ".pi5-ai-platform" / "poses"
 
 
 def build_app_context(
@@ -27,6 +35,8 @@ def build_app_context(
     camera: MockCameraService | None = None,
     wake_word: MockWakeWordEngine | None = None,
     speech: MockSpeechOutput | None = None,
+    speech_input: MockSpeechInput | None = None,
+    display: MockDisplayAdapter | None = None,
 ) -> AppContext:
     sid = session_id or str(uuid.uuid4())
     return AppContext(
@@ -43,6 +53,8 @@ def build_app_context(
             PhotoBoothState.IDLE.value,
             photobooth_transition_spec(),
         ),
+        speech_input=speech_input or MockSpeechInput(scripted_turns=["yes", "ready", "done"]),
+        display=display or MockDisplayAdapter(),
     )
 
 
@@ -59,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=DEFAULT_SESSION_DIR,
         help="Directory for atomic session JSON files",
+    )
+    parser.add_argument(
+        "--poses-dir",
+        type=Path,
+        default=DEFAULT_POSES_DIR,
+        help="Local SD-card style directory containing manifest.json and pose images",
     )
     parser.add_argument(
         "--wake-phrase",
@@ -89,8 +107,21 @@ def main(argv: list[str] | None = None) -> int:
     wake_word = MockWakeWordEngine()
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
     analyzer = MockPoseAnalyzer()
-    ctx = build_app_context(session_dir=args.session_dir, wake_word=wake_word)
+    catalog = load_pose_catalog_or_none(args.poses_dir)
+    speech_input = MockSpeechInput(scripted_turns=["yes", "ready", "done"])
+    display = MockDisplayAdapter()
+    ctx = build_app_context(
+        session_dir=args.session_dir,
+        wake_word=wake_word,
+        speech_input=speech_input,
+        display=display,
+    )
     runner = SingleAppRunner(args.lock_file)
+
+    flow_kwargs = {
+        "wake_config": wake_config,
+        "pose_catalog": catalog,
+    }
 
     if args.scripted_wake:
 
@@ -107,9 +138,9 @@ def main(argv: list[str] | None = None) -> int:
                         )
                 runner.request_stop("scripted_wake_complete")
 
-        lifecycle: PhotoBoothCoachFlow = ScriptedFlow(analyzer, wake_config=wake_config)
+        lifecycle: PhotoBoothCoachFlow = ScriptedFlow(analyzer, **flow_kwargs)
     else:
-        lifecycle = PhotoBoothCoachFlow(analyzer, wake_config=wake_config)
+        lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
 
     runner.run(ctx, lifecycle)
     return 0

@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
+from pi5_core.audio.input import SpeechInput
 from pi5_core.audio.speech import SpeechOutput
 from pi5_core.audio.wake_word import WakeWordEngine
+from pi5_core.display.adapter import DisplayAdapter
 from pi5_core.events import CoreError, CoreErrorCode
 from pi5_core.runtime.bus import BusEvent, EventBus, InMemoryEventBus, TOPIC_SHUTDOWN
 from pi5_core.state.machine import FlowStateMachine
@@ -31,6 +33,8 @@ class AppContext:
     speech: SpeechOutput
     store: SessionStore
     state_machine: FlowStateMachine
+    speech_input: SpeechInput | None = None
+    display: DisplayAdapter | None = None
 
 
 class AppLifecycle(Protocol):
@@ -209,6 +213,12 @@ class SingleAppRunner:
             if run_started:
                 _safe_step("speech.stop_speaking", ctx.speech.stop_speaking)
                 _safe_step("speech.close", ctx.speech.close)
+
+            if ctx.speech_input is not None:
+                _safe_step("speech_input.close", ctx.speech_input.close)
+
+            if ctx.display is not None:
+                _safe_step("display.close", ctx.display.close)
 
             if camera_attempted:
                 _safe_step("camera.close", ctx.camera.close)

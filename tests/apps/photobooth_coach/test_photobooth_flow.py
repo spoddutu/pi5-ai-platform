@@ -9,12 +9,19 @@ from pathlib import Path
 import pytest
 
 from pi5_core.events import CameraIssue, CapturedFrame
-from pi5_core.mocks import MockCameraService, MockSpeechOutput, MockWakeWordEngine
+from pi5_core.mocks import (
+    MockCameraService,
+    MockDisplayAdapter,
+    MockSpeechInput,
+    MockSpeechOutput,
+    MockWakeWordEngine,
+)
 from pi5_core.runtime import AppContext, BusEvent, InMemoryEventBus, SingleAppRunner, TOPIC_WAKE
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
 from photobooth_coach.analyzer import MockPoseAnalyzer
 from photobooth_coach.flow import PhotoBoothCoachFlow, _recovery_cue_for
+from photobooth_coach.poses import load_pose_catalog
 from photobooth_coach.states import PhotoBoothState, photobooth_transition_spec
 
 APP_NAME = "photobooth_coach"
@@ -44,6 +51,8 @@ def _make_context(
     camera: MockCameraService | None = None,
     wake_word: MockWakeWordEngine | None = None,
     speech: MockSpeechOutput | None = None,
+    speech_input: MockSpeechInput | None = None,
+    display: MockDisplayAdapter | None = None,
     bus: InMemoryEventBus | None = None,
 ) -> AppContext:
     return AppContext(
@@ -60,7 +69,29 @@ def _make_context(
             PhotoBoothState.IDLE.value,
             photobooth_transition_spec(),
         ),
+        speech_input=speech_input or MockSpeechInput(),
+        display=display or MockDisplayAdapter(),
     )
+
+
+def _flow(
+    analyzer: TrackingPoseAnalyzer | MockPoseAnalyzer,
+    tmp_path: Path,
+    sample_poses_dir: Path,
+    *,
+    ctx: AppContext | None = None,
+    speech_input: MockSpeechInput | None = None,
+    camera: MockCameraService | None = None,
+) -> tuple[PhotoBoothCoachFlow, AppContext]:
+    if ctx is None:
+        ctx = _make_context(
+            tmp_path,
+            speech_input=speech_input,
+            camera=camera,
+        )
+    catalog = load_pose_catalog(sample_poses_dir)
+    flow = PhotoBoothCoachFlow(analyzer, pose_catalog=catalog)
+    return flow, ctx
 
 
 def _publish_wake(bus: InMemoryEventBus, *, phrase: str = "hey coach") -> None:
@@ -72,9 +103,9 @@ def _publish_wake(bus: InMemoryEventBus, *, phrase: str = "hey coach") -> None:
     )
 
 
-def _healthy_frame() -> CapturedFrame:
+def _healthy_frame(frame_id: str = "healthy-1") -> CapturedFrame:
     return CapturedFrame(
-        frame_id="healthy-1",
+        frame_id=frame_id,
         captured_at=datetime.now(timezone.utc),
         jpeg_bytes=b"\xff\xd8\xff\xd9",
         width=640,
@@ -119,42 +150,211 @@ def _unhealthy_frame(issue: CameraIssue) -> CapturedFrame:
     )
 
 
-def test_happy_path_wake_capture_analyze_speak_idle(tmp_path: Path) -> None:
-    analyzer = TrackingPoseAnalyzer()
-    speech = MockSpeechOutput()
-    camera = MockCameraService(frames=[_healthy_frame()])
+def test_greeting_yes_shows_local_pose_groups(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
+    speech_input = MockSpeechInput(scripted_turns=["yes", "ready", "done"])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
     camera.open()
+    display = MockDisplayAdapter()
     bus = InMemoryEventBus()
-    ctx = _make_context(tmp_path, camera=camera, speech=speech, bus=bus)
-    flow = PhotoBoothCoachFlow(analyzer)
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech_input=speech_input,
+        display=display,
+        bus=bus,
+    )
+    analyzer = TrackingPoseAnalyzer()
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
 
     flow.start(ctx)
     _publish_wake(bus)
-    assert bus.drain() == 1
+    bus.drain()
 
-    assert analyzer.call_count == 1
+    pose_views = [v for v in display.views if v.kind == "pose_groups"]
+    assert pose_views
+    groups = pose_views[0].payload["groups"]
+    assert {g["group_id"] for g in groups} == {"family", "couple", "single"}
     assert ctx.state_machine.current_state == PhotoBoothState.IDLE.value
-    assert speech.spoken_texts == (analyzer.cues[0],)
-    history_states = [t.current_state for t in ctx.state_machine.history]
-    assert history_states == [
-        PhotoBoothState.CAPTURING.value,
-        PhotoBoothState.CHECKING_HEALTH.value,
-        PhotoBoothState.ANALYZING.value,
-        PhotoBoothState.SPEAKING.value,
-        PhotoBoothState.IDLE.value,
+    flow.stop(ctx)
+
+
+def test_no_response_reprompt_defaults_to_pose_groups(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
+    speech_input = MockSpeechInput(scripted_turns=[None, None, "ready", "done"])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
+    camera.open()
+    display = MockDisplayAdapter()
+    bus = InMemoryEventBus()
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech_input=speech_input,
+        display=display,
+        bus=bus,
+    )
+    flow, _ = _flow(TrackingPoseAnalyzer(), tmp_path, sample_poses_dir, ctx=ctx)
+
+    flow.start(ctx)
+    _publish_wake(bus)
+    bus.drain()
+
+    assert any(v.kind == "pose_groups" for v in display.views)
+    assert speech_input.history[0].result.timed_out
+    assert speech_input.history[1].result.timed_out
+    flow.stop(ctx)
+
+
+def test_more_time_ready_x_mark_countdown_qr(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
+    speech_input = MockSpeechInput(
+        scripted_turns=["yes", "more time", "ready", "done"],
+    )
+    speech = MockSpeechOutput()
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
+    camera.open()
+    display = MockDisplayAdapter()
+    bus = InMemoryEventBus()
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech=speech,
+        speech_input=speech_input,
+        display=display,
+        bus=bus,
+    )
+    analyzer = TrackingPoseAnalyzer()
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
+
+    flow.start(ctx)
+    _publish_wake(bus)
+    bus.drain()
+
+    assert any(v.kind == "x_mark" for v in display.views)
+    countdown_steps = [
+        v.payload["step"] for v in display.views if v.kind == "countdown"
     ]
+    assert countdown_steps == ["1", "2", "3", "Say cheese!"]
+    assert "Say cheese!" in speech.spoken_texts
+    assert any(v.kind == "qr_share" for v in display.views)
+    qr = next(v for v in display.views if v.kind == "qr_share")
+    assert qr.payload["share_options"] == ("mail", "AirDrop", "download")
+    flow.stop(ctx)
+
+
+def test_more_photos_loop_increments_photo_count(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
+    speech_input = MockSpeechInput(
+        scripted_turns=[
+            "yes",
+            "ready",
+            "more photos",
+            "yes",
+            "ready",
+            "done",
+        ]
+    )
+    camera = MockCameraService(
+        frames=[
+            _healthy_frame("pre1"),
+            _healthy_frame("shot1"),
+            _healthy_frame("pre2"),
+            _healthy_frame("shot2"),
+        ]
+    )
+    camera.open()
+    bus = InMemoryEventBus()
+    ctx = _make_context(tmp_path, camera=camera, speech_input=speech_input, bus=bus)
+    analyzer = TrackingPoseAnalyzer()
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
+
+    flow.start(ctx)
+    _publish_wake(bus)
+    bus.drain()
+
+    assert analyzer.call_count == 2
+    record = ctx.store.load(APP_NAME, "session-1")
+    assert record is not None
+    assert record.data["photo_count"] == 2
+    assert ctx.state_machine.current_state == PhotoBoothState.IDLE.value
+    flow.stop(ctx)
+
+
+def test_done_returns_idle(tmp_path: Path, sample_poses_dir: Path) -> None:
+    speech_input = MockSpeechInput(scripted_turns=["no", "done"])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
+    camera.open()
+    speech = MockSpeechOutput()
+    bus = InMemoryEventBus()
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech_input=speech_input,
+        speech=speech,
+        bus=bus,
+    )
+    flow, _ = _flow(TrackingPoseAnalyzer(), tmp_path, sample_poses_dir, ctx=ctx)
+
+    flow.start(ctx)
+    _publish_wake(bus)
+    bus.drain()
+
+    assert ctx.state_machine.current_state == PhotoBoothState.IDLE.value
+    assert speech.spoken_texts[-1].startswith("Thanks for stopping by")
+    flow.stop(ctx)
+
+
+def test_qr_timeout_returns_idle(tmp_path: Path, sample_poses_dir: Path) -> None:
+    speech_input = MockSpeechInput(scripted_turns=["no", None])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
+    camera.open()
+    bus = InMemoryEventBus()
+    ctx = _make_context(tmp_path, camera=camera, speech_input=speech_input, bus=bus)
+    flow = PhotoBoothCoachFlow(
+        TrackingPoseAnalyzer(),
+        pose_catalog=load_pose_catalog(sample_poses_dir),
+        qr_choice_timeout_seconds=0.01,
+        listen_timeout_seconds=0.01,
+    )
+
+    flow.start(ctx)
+    _publish_wake(bus)
+    bus.drain()
+
+    assert ctx.state_machine.current_state == PhotoBoothState.IDLE.value
     flow.stop(ctx)
 
 
 @pytest.mark.parametrize("issue", [CameraIssue.LOW_LIGHT, CameraIssue.OCCLUDED, CameraIssue.NO_FRAME])
-def test_unhealthy_frame_short_circuit(tmp_path: Path, issue: CameraIssue) -> None:
+def test_unhealthy_frame_short_circuit(tmp_path: Path, sample_poses_dir: Path, issue: CameraIssue) -> None:
     analyzer = TrackingPoseAnalyzer()
     speech = MockSpeechOutput()
+    speech_input = MockSpeechInput(scripted_turns=["no"])
     camera = MockCameraService(frames=[_unhealthy_frame(issue)])
     camera.open()
     bus = InMemoryEventBus()
-    ctx = _make_context(tmp_path, camera=camera, speech=speech, bus=bus)
-    flow = PhotoBoothCoachFlow(analyzer)
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech=speech,
+        speech_input=speech_input,
+        bus=bus,
+    )
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
 
     flow.start(ctx)
     _publish_wake(bus)
@@ -162,23 +362,27 @@ def test_unhealthy_frame_short_circuit(tmp_path: Path, issue: CameraIssue) -> No
 
     assert analyzer.call_count == 0
     assert ctx.state_machine.current_state == PhotoBoothState.IDLE.value
-    assert speech.spoken_texts == (_recovery_cue_for(issue),)
+    assert _recovery_cue_for(issue) in speech.spoken_texts
     history_states = [t.current_state for t in ctx.state_machine.history]
     assert PhotoBoothState.RECOVERING_CAMERA.value in history_states
-    assert PhotoBoothState.ANALYZING.value not in history_states
+    assert PhotoBoothState.SHOWING_QR_SHARE.value not in history_states
     flow.stop(ctx)
 
 
-def test_busy_state_debouncing_ignores_extra_wakes(tmp_path: Path) -> None:
+def test_busy_state_debouncing_ignores_extra_wakes(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
     analyzer = TrackingPoseAnalyzer()
     camera = MockCameraService(frames=[_healthy_frame()])
     camera.open()
     bus = InMemoryEventBus()
     ctx = _make_context(tmp_path, camera=camera, bus=bus)
-    flow = PhotoBoothCoachFlow(analyzer)
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
 
     flow.start(ctx)
-    ctx.state_machine.transition(PhotoBoothState.CAPTURING.value)
+    ctx.state_machine.transition(PhotoBoothState.SESSION_OPEN.value)
+    ctx.state_machine.transition(PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
+    ctx.state_machine.transition(PhotoBoothState.POSITIONING_X_MARK.value)
 
     _publish_wake(bus)
     bus.drain()
@@ -186,18 +390,28 @@ def test_busy_state_debouncing_ignores_extra_wakes(tmp_path: Path) -> None:
     assert analyzer.call_count == 0
     assert camera.capture_count == 0
     assert flow.ignored_wake_count == 1
-    assert ctx.state_machine.current_state == PhotoBoothState.CAPTURING.value
+    assert ctx.state_machine.current_state == PhotoBoothState.POSITIONING_X_MARK.value
     flow.stop(ctx)
 
 
-def test_tts_gating_pauses_and_resumes_wake(tmp_path: Path) -> None:
+def test_tts_gating_pauses_and_resumes_wake(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
     wake_word = MockWakeWordEngine()
     speech = MockSpeechOutput(fail_on_speak=RuntimeError("tts failed"))
-    camera = MockCameraService(frames=[_healthy_frame()])
+    speech_input = MockSpeechInput(scripted_turns=["no"])
+    camera = MockCameraService(frames=[_unhealthy_frame(CameraIssue.LOW_LIGHT)])
     camera.open()
     bus = InMemoryEventBus()
-    ctx = _make_context(tmp_path, camera=camera, speech=speech, wake_word=wake_word, bus=bus)
-    flow = PhotoBoothCoachFlow(MockPoseAnalyzer())
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        speech=speech,
+        wake_word=wake_word,
+        speech_input=speech_input,
+        bus=bus,
+    )
+    flow, _ = _flow(MockPoseAnalyzer(), tmp_path, sample_poses_dir, ctx=ctx)
 
     flow.start(ctx)
     _publish_wake(bus)
@@ -208,13 +422,16 @@ def test_tts_gating_pauses_and_resumes_wake(tmp_path: Path) -> None:
     assert wake_word.pause_count == wake_word.resume_count
 
 
-def test_atomic_session_persistence(tmp_path: Path) -> None:
+def test_atomic_session_persistence(tmp_path: Path, sample_poses_dir: Path) -> None:
     analyzer = TrackingPoseAnalyzer()
-    camera = MockCameraService(frames=[_healthy_frame()])
+    speech_input = MockSpeechInput(scripted_turns=["no", "done"])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
     camera.open()
     bus = InMemoryEventBus()
-    ctx = _make_context(tmp_path, camera=camera, bus=bus)
-    flow = PhotoBoothCoachFlow(analyzer)
+    ctx = _make_context(tmp_path, camera=camera, speech_input=speech_input, bus=bus)
+    flow, _ = _flow(analyzer, tmp_path, sample_poses_dir, ctx=ctx)
 
     flow.start(ctx)
     _publish_wake(bus)
@@ -222,27 +439,42 @@ def test_atomic_session_persistence(tmp_path: Path) -> None:
 
     record = ctx.store.load(APP_NAME, "session-1")
     assert record is not None
-    assert record.data["last_cue"] == analyzer.cues[0]
+    assert record.data["photo_count"] == 1
     assert record.data["last_issue"] == CameraIssue.NONE.value
     assert record.state == PhotoBoothState.IDLE.value
     assert record.updated_at
+    assert record.data.get("completed_at")
 
     persisted = json.loads(
         ctx.store.session_path(APP_NAME, "session-1").read_text(encoding="utf-8")
     )
     assert persisted["updated_at"] == record.updated_at
-    assert persisted["data"]["last_cue"] == analyzer.cues[0]
     flow.stop(ctx)
 
 
-def test_single_app_runner_lifecycle_teardown(tmp_path: Path) -> None:
+def test_single_app_runner_lifecycle_teardown(
+    tmp_path: Path, sample_poses_dir: Path
+) -> None:
     lock_file = tmp_path / "photobooth.lock"
     bus = InMemoryEventBus()
-    camera = MockCameraService(frames=[_healthy_frame()])
+    camera = MockCameraService(
+        frames=[_healthy_frame("pre"), _healthy_frame("shot")],
+    )
     wake_word = MockWakeWordEngine()
     speech = MockSpeechOutput()
-    ctx = _make_context(tmp_path, camera=camera, wake_word=wake_word, speech=speech, bus=bus)
-    flow = PhotoBoothCoachFlow(MockPoseAnalyzer())
+    speech_input = MockSpeechInput(scripted_turns=["no", "done"])
+    display = MockDisplayAdapter()
+    ctx = _make_context(
+        tmp_path,
+        camera=camera,
+        wake_word=wake_word,
+        speech=speech,
+        speech_input=speech_input,
+        display=display,
+        bus=bus,
+    )
+    catalog = load_pose_catalog(sample_poses_dir)
+    flow = PhotoBoothCoachFlow(MockPoseAnalyzer(), pose_catalog=catalog)
     runner = SingleAppRunner(lock_file, poll_interval_seconds=0.02)
     started = threading.Event()
 
@@ -254,7 +486,10 @@ def test_single_app_runner_lifecycle_teardown(tmp_path: Path) -> None:
             runner.request_stop("test_complete")
 
     t = threading.Thread(
-        target=lambda: runner.run(ctx, RunnerLifecycle(MockPoseAnalyzer())),
+        target=lambda: runner.run(
+            ctx,
+            RunnerLifecycle(MockPoseAnalyzer(), pose_catalog=catalog),
+        ),
         daemon=True,
     )
     t.start()
@@ -266,6 +501,8 @@ def test_single_app_runner_lifecycle_teardown(tmp_path: Path) -> None:
     assert ctx.camera.is_open is False
     assert ctx.wake_word.is_running is False
     assert ctx.speech.is_closed is True
+    assert display.is_closed is True
+    assert speech_input.is_closed is True
     assert bus.is_running is False
 
     ctx_retry = _make_context(tmp_path, session_id="session-2")

@@ -5,9 +5,12 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from pi5_core.audio import WakeWordConfig
+from pi5_core.audio import SpeechInput, WakeWordConfig
 from pi5_core.audio.coordinator import AudioCoordinator
+from pi5_core.audio.input import SpeechListenResult
+from pi5_core.display.adapter import PoseGroupDisplay, QrShareView, XMarkView
 from pi5_core.events import CameraIssue, CapturedFrame, CoreError, WakeEvent
+from pi5_core.audio.input import normalize_speech_intent
 from pi5_core.runtime.bus import BusEvent, TOPIC_WAKE
 from pi5_core.runtime.runner import AppContext, AppLifecycle
 from pi5_core.state.machine import FlowStateMachine
@@ -16,9 +19,20 @@ from pi5_core.vision.camera import CameraService
 from pi5_core.vision.health import evaluate_frame_health
 
 from photobooth_coach.analyzer import PoseAnalyzer
+from photobooth_coach.poses import PoseCatalog, pose_groups_for_display
 from photobooth_coach.states import PhotoBoothState
 
 logger = logging.getLogger(__name__)
+
+GREETING_TEXT = "Welcome to the event, Do you want to look for any poses?"
+POSE_REPROMPT_TEXT = "I didn't catch that. Do you want to look for any poses?"
+MORE_TIME_ACK_TEXT = "Take your time. Let me know when you are ready."
+READY_PROMPT_TEXT = "When you're ready, say ready."
+X_MARK_PROMPT_TEXT = "Please stand near or on the X mark."
+GOODBYE_TEXT = "Thanks for stopping by. See you next time."
+COUNTDOWN_STEPS = ("1", "2", "3", "Say cheese!")
+SHARE_OPTIONS = ("mail", "AirDrop", "download")
+
 
 _RECOVERY_CUES: dict[CameraIssue, str] = {
     CameraIssue.NO_FRAME: "The camera did not capture a frame. Please try again.",
@@ -53,20 +67,34 @@ def _wake_from_bus_event(event: BusEvent) -> WakeEvent:
     return WakeEvent(**kwargs)
 
 
+def _intent_from_result(result: SpeechListenResult) -> str | None:
+    if result.timed_out:
+        return None
+    if result.intent:
+        return result.intent
+    return normalize_speech_intent(result.text)
+
+
 class PhotoBoothCoachFlow(AppLifecycle):
-    """Coordinates wake handling, capture, health checks, analysis, and speech."""
+    """Alexa-style multi-turn flow: greet, poses, X-mark capture, QR/share loop."""
 
     def __init__(
         self,
         analyzer: PoseAnalyzer,
         *,
+        pose_catalog: PoseCatalog | None = None,
         wake_config: WakeWordConfig | None = None,
         audio_cooldown_seconds: float = 0.0,
+        listen_timeout_seconds: float = 8.0,
+        qr_choice_timeout_seconds: float = 30.0,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._analyzer = analyzer
+        self._pose_catalog = pose_catalog
         self._wake_config = wake_config or WakeWordConfig(phrases=("hey coach",))
         self._audio_cooldown_seconds = audio_cooldown_seconds
+        self._listen_timeout_seconds = listen_timeout_seconds
+        self._qr_choice_timeout_seconds = qr_choice_timeout_seconds
         self._sleep_fn = sleep_fn
 
         self._coordinator: AudioCoordinator | None = None
@@ -97,6 +125,8 @@ class PhotoBoothCoachFlow(AppLifecycle):
             initial_data={
                 "last_cue": "",
                 "last_issue": CameraIssue.NONE.value,
+                "photo_count": 0,
+                "wake_phrase": "",
             },
         )
 
@@ -164,7 +194,107 @@ class PhotoBoothCoachFlow(AppLifecycle):
 
     def _run_wake_cycle(self, ctx: AppContext, wake: WakeEvent) -> None:
         sm = ctx.state_machine
-        self._transition(sm, PhotoBoothState.CAPTURING.value, context={"wake_phrase": wake.phrase})
+        self._transition(sm, PhotoBoothState.SESSION_OPEN.value, context={"wake_phrase": wake.phrase})
+        self._set_session_field(ctx, wake_phrase=wake.phrase, photo_count=0)
+
+        self._transition(sm, PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
+        self._speak(ctx, GREETING_TEXT)
+        preference = self._listen_pose_preference(ctx)
+
+        if preference is True:
+            self._show_pose_groups(ctx)
+            self._await_ready_after_poses(ctx)
+        elif preference is False:
+            pass
+        else:
+            self._show_pose_groups(ctx)
+
+        self._run_x_mark_capture(ctx)
+        if ctx.state_machine.current_state == PhotoBoothState.IDLE.value:
+            return
+
+        while True:
+            choice = self._run_qr_share_round(ctx)
+            if choice == "more_photos":
+                logger.info("More photos requested; photo_count=%s", self._photo_count(ctx))
+                self._transition(sm, PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
+                self._speak(ctx, "Would you like to browse poses again? Say yes or no.")
+                again = self._listen_pose_preference(ctx)
+                if again is not False:
+                    self._show_pose_groups(ctx)
+                    self._await_ready_after_poses(ctx)
+                self._run_x_mark_capture(ctx)
+                continue
+            break
+
+        self._finalize_session(ctx)
+
+    def _listen_pose_preference(self, ctx: AppContext) -> bool | None:
+        """Return True for yes, False for no, None if defaulted to poses after timeout."""
+        first = self._listen(ctx)
+        intent = _intent_from_result(first)
+        if intent == "yes":
+            return True
+        if intent == "no":
+            return False
+        if first.has_response:
+            return True
+
+        self._transition(ctx.state_machine, PhotoBoothState.SPEAKING.value)
+        self._speak(ctx, POSE_REPROMPT_TEXT)
+        self._transition(ctx.state_machine, PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
+        second = self._listen(ctx)
+        intent2 = _intent_from_result(second)
+        if intent2 == "yes":
+            return True
+        if intent2 == "no":
+            return False
+        return None
+
+    def _show_pose_groups(self, ctx: AppContext) -> None:
+        sm = ctx.state_machine
+        self._transition(sm, PhotoBoothState.SHOWING_POSE_GROUPS.value)
+        display = ctx.display
+        if display is not None and self._pose_catalog is not None:
+            groups = []
+            for group_id, title, image_paths, cues in pose_groups_for_display(self._pose_catalog):
+                groups.append(
+                    PoseGroupDisplay(
+                        group_id=group_id,
+                        title=title,
+                        image_paths=image_paths,
+                        cues=cues,
+                    )
+                )
+            display.show_pose_groups(groups)
+
+    def _await_ready_after_poses(self, ctx: AppContext) -> None:
+        sm = ctx.state_machine
+        self._transition(sm, PhotoBoothState.AWAITING_READY.value)
+        while True:
+            result = self._listen(ctx)
+            intent = _intent_from_result(result)
+            if intent == "more_time":
+                self._speak(ctx, MORE_TIME_ACK_TEXT)
+                self._speak(ctx, READY_PROMPT_TEXT)
+                ready_result = self._listen(ctx, timeout_seconds=self._listen_timeout_seconds)
+                if _intent_from_result(ready_result) != "ready" and not ready_result.has_response:
+                    continue
+                break
+            if intent == "ready" or intent == "yes" or not result.has_response:
+                break
+            if intent == "no":
+                break
+
+    def _run_x_mark_capture(self, ctx: AppContext) -> bool:
+        sm = ctx.state_machine
+        self._transition(sm, PhotoBoothState.POSITIONING_X_MARK.value)
+        display = ctx.display
+        if display is not None:
+            display.show_x_mark(
+                XMarkView(message=X_MARK_PROMPT_TEXT, status="positioning"),
+            )
+        self._speak(ctx, X_MARK_PROMPT_TEXT)
 
         frame = self._capture_frame(ctx.camera)
         self._transition(sm, PhotoBoothState.CHECKING_HEALTH.value)
@@ -183,14 +313,70 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 health.mean_luma,
             )
             self._handle_unhealthy_frame(ctx, issue)
-            return
+            return False
 
         self._transition(sm, PhotoBoothState.ANALYZING.value)
         cue = self._analyzer.analyze_pose(frame)
-        self._transition(sm, PhotoBoothState.SPEAKING.value)
         self._speak(ctx, cue)
+
+        self._transition(sm, PhotoBoothState.COUNTDOWN_CAPTURE.value)
+        photo_index = self._photo_count(ctx) + 1
+        for step in COUNTDOWN_STEPS:
+            if display is not None:
+                display.show_countdown_capture(step=step, photo_index=photo_index)
+            self._speak(ctx, step)
+
+        self._transition(sm, PhotoBoothState.CAPTURING.value)
+        captured = self._capture_frame(ctx.camera)
+        self._set_session_field(ctx, last_cue=cue, last_issue=CameraIssue.NONE.value)
+        self._increment_photo_count(ctx)
+        self._transition(sm, PhotoBoothState.SHOWING_QR_SHARE.value)
+        logger.info(
+            "Captured photo bytes=%s photo_count=%s",
+            len(captured.jpeg_bytes),
+            self._photo_count(ctx),
+        )
+        return True
+
+    def _run_qr_share_round(self, ctx: AppContext) -> str:
+        sm = ctx.state_machine
+        if sm.current_state != PhotoBoothState.SHOWING_QR_SHARE.value:
+            self._transition(sm, PhotoBoothState.SHOWING_QR_SHARE.value)
+        display = ctx.display
+        photo_count = self._photo_count(ctx)
+        if display is not None:
+            display.show_qr_share(
+                QrShareView(
+                    qr_payload=f"photobooth://session/{ctx.session_id}/photo/{photo_count}",
+                    share_options=SHARE_OPTIONS,
+                    photo_count=photo_count,
+                )
+            )
+
+        self._transition(sm, PhotoBoothState.AWAITING_SHARE_CHOICE.value)
+        self._speak(
+            ctx,
+            "Scan the QR code to share via mail, AirDrop, or download. "
+            'Say "More Photos" or "Done" when finished.',
+        )
+        result = self._listen(ctx, timeout_seconds=self._qr_choice_timeout_seconds)
+        intent = _intent_from_result(result)
+        if intent == "more_photos":
+            return "more_photos"
+        if intent == "done" or result.timed_out or not result.has_response:
+            return "done"
+        normalized = (result.text or "").lower()
+        if "more" in normalized and "photo" in normalized:
+            return "more_photos"
+        return "done"
+
+    def _finalize_session(self, ctx: AppContext) -> None:
+        sm = ctx.state_machine
+        self._speak(ctx, GOODBYE_TEXT)
+        if ctx.display is not None:
+            ctx.display.clear()
         self._transition(sm, PhotoBoothState.IDLE.value)
-        self._persist_session(ctx, last_cue=cue, last_issue=CameraIssue.NONE)
+        self._persist_session_summary(ctx)
 
     def _handle_unhealthy_frame(self, ctx: AppContext, issue: CameraIssue) -> None:
         sm = ctx.state_machine
@@ -201,8 +387,12 @@ class PhotoBoothCoachFlow(AppLifecycle):
         )
         cue = _recovery_cue_for(issue)
         self._speak(ctx, cue)
-        self._transition(sm, PhotoBoothState.IDLE.value)
+        if ctx.display is not None:
+            ctx.display.show_x_mark(
+                XMarkView(message=cue, status=f"recovering:{issue.value}"),
+            )
         self._persist_session(ctx, last_cue=cue, last_issue=issue)
+        self._transition(sm, PhotoBoothState.IDLE.value)
 
     def _capture_frame(self, camera: CameraService) -> CapturedFrame:
         try:
@@ -220,12 +410,64 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 metadata={"capture_error": str(exc)},
             )
 
+    def _require_speech_input(self, ctx: AppContext) -> SpeechInput:
+        if ctx.speech_input is None:
+            raise RuntimeError("PhotoBoothCoachFlow requires AppContext.speech_input")
+        return ctx.speech_input
+
+    def _listen(
+        self,
+        ctx: AppContext,
+        *,
+        timeout_seconds: float | None = None,
+        prompt: str | None = None,
+    ) -> SpeechListenResult:
+        speech_input = self._require_speech_input(ctx)
+        return speech_input.listen(
+            timeout_seconds=timeout_seconds or self._listen_timeout_seconds,
+            prompt=prompt,
+        )
+
     def _speak(self, ctx: AppContext, text: str) -> None:
         coordinator = self._coordinator
         if coordinator is None:
             raise RuntimeError("PhotoBoothCoachFlow started without AudioCoordinator")
         logger.info("Speaking cue: %s", text)
+        self._transition(ctx.state_machine, PhotoBoothState.SPEAKING.value)
         coordinator.speak(text)
+
+    def _photo_count(self, ctx: AppContext) -> int:
+        record = ctx.store.get_or_create(
+            ctx.app_name,
+            ctx.session_id,
+            initial_state=PhotoBoothState.IDLE.value,
+        )
+        raw = record.data.get("photo_count", 0)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+
+    def _increment_photo_count(self, ctx: AppContext) -> int:
+        count = self._photo_count(ctx) + 1
+        self._set_session_field(ctx, photo_count=count)
+        return count
+
+    def _set_session_field(self, ctx: AppContext, **fields: Any) -> None:
+        record = ctx.store.get_or_create(
+            ctx.app_name,
+            ctx.session_id,
+            initial_state=PhotoBoothState.IDLE.value,
+        )
+        ctx.store.save(
+            SessionRecord(
+                app_name=record.app_name,
+                session_id=record.session_id,
+                state=ctx.state_machine.current_state,
+                data={**record.data, **fields},
+                updated_at=record.updated_at,
+            )
+        )
 
     def _persist_session(
         self,
@@ -234,29 +476,44 @@ class PhotoBoothCoachFlow(AppLifecycle):
         last_cue: str,
         last_issue: CameraIssue,
     ) -> None:
+        self._set_session_field(
+            ctx,
+            last_cue=last_cue,
+            last_issue=last_issue.value,
+        )
+        logger.info(
+            "Session saved app=%s session=%s state=%s last_issue=%s",
+            ctx.app_name,
+            ctx.session_id,
+            ctx.state_machine.current_state,
+            last_issue.value,
+        )
+
+    def _persist_session_summary(self, ctx: AppContext) -> None:
         record = ctx.store.get_or_create(
             ctx.app_name,
             ctx.session_id,
             initial_state=PhotoBoothState.IDLE.value,
         )
-        updated = SessionRecord(
-            app_name=record.app_name,
-            session_id=record.session_id,
-            state=ctx.state_machine.current_state,
-            data={
-                **record.data,
-                "last_cue": last_cue,
-                "last_issue": last_issue.value,
-            },
-            updated_at=record.updated_at,
+        summary = {
+            **record.data,
+            "photo_count": self._photo_count(ctx),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        ctx.store.save(
+            SessionRecord(
+                app_name=record.app_name,
+                session_id=record.session_id,
+                state=ctx.state_machine.current_state,
+                data=summary,
+                updated_at=record.updated_at,
+            )
         )
-        ctx.store.save(updated)
         logger.info(
-            "Session saved app=%s session=%s state=%s last_issue=%s",
-            updated.app_name,
-            updated.session_id,
-            updated.state,
-            last_issue.value,
+            "Session summary saved app=%s session=%s photos=%s",
+            ctx.app_name,
+            ctx.session_id,
+            summary.get("photo_count"),
         )
 
     @staticmethod
