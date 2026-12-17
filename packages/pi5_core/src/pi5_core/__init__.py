@@ -1,3 +1,4 @@
+from pi5_core.config import DriverMode, PlatformConfig
 from pi5_core.events import (
     CameraIssue,
     CapturedFrame,
@@ -12,6 +13,8 @@ __all__ = [
     "CapturedFrame",
     "CoreError",
     "CoreErrorCode",
+    "DriverMode",
+    "PlatformConfig",
     "StateTransition",
     "WakeEvent",
 ]

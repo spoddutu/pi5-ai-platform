@@ -1,9 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pi5-ai-platform"
 version = "0.1.0"
+description = "Shared Raspberry Pi 5 AI core and single-app runtime platform"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+# Note: picamera2 and Qt/Wayland bindings on Pi 5 are provided via system site-packages
+# (apt + `venv --system-site-packages`).
+pi = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "sounddevice>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["packages/pi5_core/src"]
+
 [tool.pytest.ini_options]
-testpaths = ["tests", "packages"]
-pythonpath = ["packages/pi5_core/src"]
+testpaths = ["tests", "packages", "apps"]
+pythonpath = [
+    "packages/pi5_core/src",
+    "apps/photobooth_coach/src",
+    "apps/cooking_assistant/src",
+    "apps/adaptive_tutor/src",
+]
