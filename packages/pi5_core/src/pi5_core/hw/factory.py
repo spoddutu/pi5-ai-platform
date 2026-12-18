@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Callable, Literal
+
+from pi5_core.audio.input import SpeechInput
+from pi5_core.audio.speech import SpeechOutput
+from pi5_core.audio.wake_word import WakeWordEngine
+from pi5_core.display.adapter import DisplayAdapter
+from pi5_core.mocks import (
+    MockCameraService,
+    MockDisplayAdapter,
+    MockSpeechInput,
+    MockSpeechOutput,
+    MockWakeWordEngine,
+)
+from pi5_core.vision.camera import CameraService
+
+HardwareMode = Literal["mock", "pi5"]
+
+
+@dataclass(frozen=True)
+class AdapterBundle:
+    camera: CameraService
+    wake_word: WakeWordEngine
+    speech: SpeechOutput
+    display: DisplayAdapter
+    local_speech_input: SpeechInput
+
+
+def create_adapters(
+    mode: HardwareMode = "mock",
+    *,
+    scripted_speech_turns: Sequence[str | None] | None = None,
+    on_display_command: Callable[[str], None] | None = None,
+) -> AdapterBundle:
+    """Construct mock or Pi 5 hardware adapters without importing Pi-only deps at import time."""
+    turns = list(scripted_speech_turns or ["yes", "ready", "done"])
+
+    if mode == "mock":
+        return AdapterBundle(
+            camera=MockCameraService(),
+            wake_word=MockWakeWordEngine(),
+            speech=MockSpeechOutput(),
+            display=MockDisplayAdapter(),
+            local_speech_input=MockSpeechInput(scripted_turns=turns),
+        )
+
+    if mode != "pi5":
+        raise ValueError(f"Unsupported hardware mode: {mode!r}")
+
+    # Lazy imports keep macOS/CI imports free of Pi-only packages.
+    from pi5_core.hw.camera import PiCameraService
+    from pi5_core.hw.display import LocalWebDisplayAdapter
+    from pi5_core.hw.speech_input import WhisperLocalSpeechInput
+    from pi5_core.hw.speech_output import PiperSpeechOutput
+    from pi5_core.hw.wake_word import OpenWakeWordEngine
+
+    return AdapterBundle(
+        camera=PiCameraService(),
+        wake_word=OpenWakeWordEngine(),
+        speech=PiperSpeechOutput(),
+        display=LocalWebDisplayAdapter(on_touch_command=on_display_command),
+        local_speech_input=WhisperLocalSpeechInput(),
+    )

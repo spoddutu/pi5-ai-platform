@@ -20,6 +20,15 @@ pi = [
     "pillow>=10.0",
     "sounddevice>=0.4",
 ]
+# Pi 5 photobooth hardware stack (Picamera2 itself comes from apt / system site-packages).
+pi5 = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "sounddevice>=0.4",
+    "openwakeword>=0.6.0",
+    "piper-tts>=1.2.0",
+    "openai-whisper>=20231117",
+]
 
 [tool.setuptools.packages.find]
 where = ["packages/pi5_core/src"]

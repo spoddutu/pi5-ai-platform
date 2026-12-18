@@ -13,13 +13,12 @@ from pi5_core.audio import (
     WakeWordConfig,
     check_venue,
 )
-from pi5_core.mocks import (
-    MockCameraService,
-    MockDisplayAdapter,
-    MockSpeechInput,
-    MockSpeechOutput,
-    MockWakeWordEngine,
-)
+from pi5_core.audio.speech import SpeechOutput
+from pi5_core.audio.wake_word import WakeWordEngine
+from pi5_core.display.adapter import DisplayAdapter
+from pi5_core.hw import create_adapters
+from pi5_core.mocks import MockSpeechInput, MockWakeWordEngine
+from pi5_core.vision.camera import CameraService
 from pi5_core.runtime import AppContext, InMemoryEventBus, SingleAppRunner
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
@@ -69,20 +68,34 @@ def build_app_context(
     session_id: str | None = None,
     session_dir: Path | None = None,
     bus: InMemoryEventBus | None = None,
-    camera: MockCameraService | None = None,
-    wake_word: MockWakeWordEngine | None = None,
-    speech: MockSpeechOutput | None = None,
+    camera: CameraService | None = None,
+    wake_word: WakeWordEngine | None = None,
+    speech: SpeechOutput | None = None,
     speech_input: SpeechInput | None = None,
-    display: MockDisplayAdapter | None = None,
+    display: DisplayAdapter | None = None,
 ) -> AppContext:
     sid = session_id or str(uuid.uuid4())
+    needs_defaults = (
+        camera is None
+        or wake_word is None
+        or speech is None
+        or speech_input is None
+        or display is None
+    )
+    defaults = create_adapters("mock") if needs_defaults else None
+    assert defaults is not None or not needs_defaults
+
+    def _mock(component: str) -> object:
+        assert defaults is not None
+        return getattr(defaults, component)
+
     return AppContext(
         app_name=APP_NAME,
         session_id=sid,
         bus=bus or InMemoryEventBus(),
-        camera=camera or MockCameraService(),
-        wake_word=wake_word or MockWakeWordEngine(),
-        speech=speech or MockSpeechOutput(),
+        camera=camera or _mock("camera"),  # type: ignore[arg-type]
+        wake_word=wake_word or _mock("wake_word"),  # type: ignore[arg-type]
+        speech=speech or _mock("speech"),  # type: ignore[arg-type]
         store=JsonFileSessionStore(session_dir or DEFAULT_SESSION_DIR),
         state_machine=InMemoryFlowStateMachine(
             APP_NAME,
@@ -90,15 +103,19 @@ def build_app_context(
             PhotoBoothState.IDLE.value,
             photobooth_transition_spec(),
         ),
-        speech_input=speech_input or MockSpeechInput(scripted_turns=["yes", "ready", "done"]),
-        display=display or MockDisplayAdapter(),
+        speech_input=speech_input or _mock("local_speech_input"),  # type: ignore[arg-type]
+        display=display or _mock("display"),  # type: ignore[arg-type]
     )
 
 
-def _build_routed_speech_input(stt_config: SttConfig) -> RoutedSpeechInput:
+def _build_routed_speech_input(
+    stt_config: SttConfig,
+    *,
+    local: SpeechInput | None = None,
+) -> RoutedSpeechInput:
     scripted_turns = ["yes", "ready", "done"]
     cloud_speech = MockSpeechInput(scripted_turns=list(scripted_turns))
-    local_speech = MockSpeechInput(scripted_turns=list(scripted_turns))
+    local_speech = local or MockSpeechInput(scripted_turns=list(scripted_turns))
     health_probe = (
         (lambda: _venue_probe_for_cli(stt_config)) if stt_config.endpoint_url else None
     )
@@ -168,6 +185,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run cloud venue latency check and exit (no booth run loop)",
     )
+    parser.add_argument(
+        "--hardware",
+        choices=("mock", "pi5"),
+        default="mock",
+        help="Hardware adapter bundle: desktop mocks (default) or Pi 5 drivers",
+    )
     args = parser.parse_args(argv)
 
     stt_config = SttConfig(
@@ -189,16 +212,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("photobooth_coach").setLevel(log_level)
 
-    wake_word = MockWakeWordEngine()
+    adapters = create_adapters(args.hardware)
+    wake_word = adapters.wake_word
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
     analyzer = MockPoseAnalyzer()
     catalog = load_pose_catalog_or_none(args.poses_dir)
-    display = MockDisplayAdapter()
     ctx = build_app_context(
         session_dir=args.session_dir,
+        camera=adapters.camera,
         wake_word=wake_word,
-        speech_input=_build_routed_speech_input(stt_config),
-        display=display,
+        speech=adapters.speech,
+        speech_input=_build_routed_speech_input(
+            stt_config,
+            local=adapters.local_speech_input,
+        ),
+        display=adapters.display,
     )
     runner = SingleAppRunner(args.lock_file)
 
@@ -212,7 +240,14 @@ def main(argv: list[str] | None = None) -> int:
         class ScriptedFlow(PhotoBoothCoachFlow):
             def start(self, c: AppContext) -> None:
                 super().start(c)
-                wake_word.emit_wake(args.wake_phrase, session_id=c.session_id)
+                emit = getattr(wake_word, "emit_wake", None)
+                if emit is None:
+                    logging.warning(
+                        "--scripted-wake requires MockWakeWordEngine; "
+                        "use --hardware mock or trigger wake manually on Pi 5"
+                    )
+                else:
+                    emit(args.wake_phrase, session_id=c.session_id)
                 bus = c.bus
                 if isinstance(bus, InMemoryEventBus):
                     bus.drain()
