@@ -247,7 +247,9 @@ def test_more_time_ready_x_mark_countdown_qr(
     assert "Say cheese!" in speech.spoken_texts
     assert any(v.kind == "qr_share" for v in display.views)
     qr = next(v for v in display.views if v.kind == "qr_share")
-    assert qr.payload["share_options"] == ("mail", "AirDrop", "download")
+    options = qr.payload["share_options"]
+    assert "mail" in options and "AirDrop" in options and "download" in options
+    assert "style:original" in options
     flow.stop(ctx)
 
 

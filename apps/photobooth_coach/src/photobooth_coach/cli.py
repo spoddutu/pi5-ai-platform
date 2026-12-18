@@ -23,6 +23,8 @@ from pi5_core.runtime import AppContext, InMemoryEventBus, SingleAppRunner
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
 from photobooth_coach.analyzer import MockPoseAnalyzer
+from photobooth_coach.display.preview_share import PreviewUiState, format_preview_ui_lines
+from photobooth_coach.event_profile import resolve_event_policy
 from photobooth_coach.flow import PhotoBoothCoachFlow
 from photobooth_coach.poses import load_pose_catalog_or_none
 from photobooth_coach.states import PhotoBoothState, photobooth_transition_spec
@@ -217,10 +219,34 @@ def main(argv: list[str] | None = None) -> int:
         default=8.0,
         help="Cloud styling timeout in seconds before local fallback",
     )
+    parser.add_argument(
+        "--event-profile",
+        type=Path,
+        default=None,
+        help="Optional event_profile.json with per-event cloud/STT policy locks",
+    )
+    parser.add_argument(
+        "--disable-cloud-style",
+        action="store_true",
+        help="Force cloud photo styling off for this run (overrides event profile)",
+    )
+    parser.add_argument(
+        "--disable-cloud-stt",
+        action="store_true",
+        help="Force cloud speech-to-text off for this run (overrides event profile)",
+    )
     args = parser.parse_args(argv)
 
+    event_policy = resolve_event_policy(
+        profile_path=args.event_profile,
+        disable_cloud_style=args.disable_cloud_style,
+        disable_cloud_stt=args.disable_cloud_stt,
+        cli_stt_mode=args.stt_mode,
+        cli_style_mode=args.style_mode,
+    )
+
     stt_config = SttConfig(
-        mode=args.stt_mode,
+        mode=event_policy.stt_mode,
         cloud_timeout_s=args.stt_timeout_s,
         endpoint_url=args.stt_endpoint_url,
     )
@@ -242,8 +268,9 @@ def main(argv: list[str] | None = None) -> int:
     wake_word = adapters.wake_word
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
     style_config = StyleConfig(
-        mode=args.style_mode,
+        mode=event_policy.style_mode,
         cloud_timeout_s=args.style_timeout_s,
+        allow_cloud=event_policy.allow_cloud_style,
     )
     style_engine = RoutedStyleEngine(
         local=LocalStyleEngine(),
@@ -270,11 +297,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     runner = SingleAppRunner(args.lock_file)
 
+    def _preview_ui_sink(state: PreviewUiState) -> None:
+        for line in format_preview_ui_lines(state):
+            print(line)
+
     flow_kwargs = {
         "wake_config": wake_config,
         "pose_catalog": catalog,
         "style_engine": style_engine,
         "template_composer": template_composer,
+        "event_policy": event_policy,
+        "preview_ui_sink": _preview_ui_sink,
     }
 
     if args.scripted_wake:

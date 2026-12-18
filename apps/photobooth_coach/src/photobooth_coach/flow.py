@@ -8,7 +8,7 @@ from typing import Any, Callable
 from pi5_core.audio import SpeechInput, WakeWordConfig
 from pi5_core.audio.coordinator import AudioCoordinator
 from pi5_core.audio.input import SpeechListenResult
-from pi5_core.display.adapter import PoseGroupDisplay, QrShareView, XMarkView
+from pi5_core.display.adapter import PoseGroupDisplay, XMarkView
 from pi5_core.events import CameraIssue, CapturedFrame, CoreError, WakeEvent
 from pi5_core.audio.input import normalize_speech_intent
 from pi5_core.runtime.bus import BusEvent, TOPIC_WAKE
@@ -19,6 +19,14 @@ from pi5_core.vision.camera import CameraService
 from pi5_core.vision.health import evaluate_frame_health
 
 from photobooth_coach.analyzer import PoseAnalyzer
+from photobooth_coach.display.preview_share import (
+    PhotoboothPreviewShareView,
+    PreviewUiSink,
+    build_preview_ui_state,
+    present_preview_share,
+    touch_commands_for_preview,
+)
+from photobooth_coach.event_profile import EventPolicy
 from photobooth_coach.poses import PoseCatalog, pose_groups_for_display
 from photobooth_coach.states import PhotoBoothState
 from photobooth_coach.styling.commands import (
@@ -29,7 +37,13 @@ from photobooth_coach.styling.commands import (
     parse_booth_command,
 )
 from photobooth_coach.styling.config import StyleMode
-from photobooth_coach.styling.router import RoutedStyleEngine
+from photobooth_coach.styling.router import RoutedStyleEngine, StyleResult
+from photobooth_coach.styling.voice_intents import (
+    CloudModeVoiceIntent,
+    LocalModeVoiceIntent,
+    StyleVoiceIntent,
+    parse_preview_voice_intent,
+)
 from photobooth_coach.templates.composer import TemplateComposer
 
 logger = logging.getLogger(__name__)
@@ -42,6 +56,9 @@ X_MARK_PROMPT_TEXT = "Please stand near or on the X mark."
 GOODBYE_TEXT = "Thanks for stopping by. See you next time."
 COUNTDOWN_STEPS = ("1", "2", "3", "Say cheese!")
 SHARE_OPTIONS = ("mail", "AirDrop", "download")
+CLOUD_STYLE_DISABLED_NOTICE = (
+    "Cloud styles are disabled for this event; using local filters."
+)
 
 
 _RECOVERY_CUES: dict[CameraIssue, str] = {
@@ -95,6 +112,8 @@ class PhotoBoothCoachFlow(AppLifecycle):
         pose_catalog: PoseCatalog | None = None,
         style_engine: RoutedStyleEngine | None = None,
         template_composer: TemplateComposer | None = None,
+        event_policy: EventPolicy | None = None,
+        preview_ui_sink: PreviewUiSink | None = None,
         wake_config: WakeWordConfig | None = None,
         audio_cooldown_seconds: float = 0.0,
         listen_timeout_seconds: float = 8.0,
@@ -105,6 +124,8 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._pose_catalog = pose_catalog
         self._style_engine = style_engine
         self._template_composer = template_composer
+        self._event_policy = (event_policy or EventPolicy()).with_cloud_locks_enforced()
+        self._preview_ui_sink = preview_ui_sink
         self._wake_config = wake_config or WakeWordConfig(phrases=("hey coach",))
         self._audio_cooldown_seconds = audio_cooldown_seconds
         self._listen_timeout_seconds = listen_timeout_seconds
@@ -117,9 +138,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._ignored_wake_count = 0
         self._raw_capture_bytes: bytes | None = None
         self._preview_bytes: bytes | None = None
-        self._current_style = "original"
-        self._current_template_id: str | None = None
+        self._active_style = "original"
+        self._active_template_id: str | None = None
         self._style_mode_override: StyleMode | None = None
+        self._last_style_result: StyleResult | None = None
+        self._cloud_style_panel_open = False
 
     @property
     def ignored_wake_count(self) -> int:
@@ -348,10 +371,15 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._transition(sm, PhotoBoothState.CAPTURING.value)
         captured = self._capture_frame(ctx.camera)
         self._raw_capture_bytes = bytes(captured.jpeg_bytes)
-        self._current_style = "original"
-        self._current_template_id = None
+        self._active_style = "original"
+        self._active_template_id = None
         self._style_mode_override = None
+        self._cloud_style_panel_open = False
         self._preview_bytes = self._render_preview()
+        self._set_session_field(
+            ctx,
+            raw_image_bytes=len(self._raw_capture_bytes),
+        )
         self._set_session_field(ctx, last_cue=cue, last_issue=CameraIssue.NONE.value)
         self._increment_photo_count(ctx)
         self._persist_preview_metadata(ctx)
@@ -387,6 +415,12 @@ class PhotoBoothCoachFlow(AppLifecycle):
             if "more" in normalized and "photo" in normalized:
                 return "more_photos"
 
+            voice_intent = parse_preview_voice_intent(result.text)
+            if voice_intent is not None:
+                self._apply_preview_voice_intent(ctx, voice_intent)
+                self._show_qr_share_view(ctx)
+                continue
+
             command = parse_booth_command(result.text)
             if command is not None:
                 self._apply_booth_command(ctx, command)
@@ -397,71 +431,161 @@ class PhotoBoothCoachFlow(AppLifecycle):
     def _show_qr_share_view(self, ctx: AppContext) -> None:
         display = ctx.display
         photo_count = self._photo_count(ctx)
-        if display is not None:
-            display.show_qr_share(
-                QrShareView(
-                    qr_payload=f"photobooth://session/{ctx.session_id}/photo/{photo_count}",
-                    share_options=SHARE_OPTIONS,
-                    photo_count=photo_count,
-                )
-            )
+        if display is None:
+            return
+        template_ids = self._template_ids()
+        touch_commands = touch_commands_for_preview(
+            allow_cloud_style=self._event_policy.allow_cloud_style,
+            cloud_panel_open=self._cloud_style_panel_open,
+            template_ids=template_ids,
+        )
+        ui_state = build_preview_ui_state(
+            allow_cloud_style=self._event_policy.allow_cloud_style,
+            cloud_panel_open=self._cloud_style_panel_open,
+            template_ids=template_ids,
+            active_style=self._active_style,
+            active_template_id=self._active_template_id,
+            style_backend=self._style_backend_label(),
+        )
+        self._emit_preview_ui(ui_state)
+        present_preview_share(
+            display,
+            PhotoboothPreviewShareView(
+                qr_payload=f"photobooth://session/{ctx.session_id}/photo/{photo_count}",
+                share_options=SHARE_OPTIONS,
+                photo_count=photo_count,
+                touch_commands=touch_commands,
+                preview_state=ui_state,
+            ),
+        )
+
+    def _effective_style_mode(self, style_mode_override: StyleMode | None = None) -> StyleMode:
+        if style_mode_override is not None:
+            return style_mode_override
+        if self._style_mode_override is not None:
+            return self._style_mode_override
+        return self._event_policy.style_mode
 
     def _render_preview(self, *, style_mode_override: StyleMode | None = None) -> bytes:
         if self._raw_capture_bytes is None:
             return b""
         styled = self._raw_capture_bytes
         if self._style_engine is not None:
-            mode_override = style_mode_override or self._style_mode_override
+            mode_for_apply = self._effective_style_mode(style_mode_override)
             result = self._style_engine.apply(
-                styled,
-                self._current_style,
-                mode_override=mode_override,
+                self._raw_capture_bytes,
+                self._active_style,
+                mode_override=mode_for_apply,
             )
+            self._last_style_result = result
             styled = result.image_bytes
-        if self._template_composer is not None and self._current_template_id:
+        if self._template_composer is not None and self._active_template_id:
             styled = self._template_composer.compose(
                 styled,
-                template_id=self._current_template_id,
+                template_id=self._active_template_id,
             )
         return styled
 
+    def _style_backend_label(self) -> str:
+        if self._last_style_result is not None:
+            return self._last_style_result.backend
+        if self._style_engine is not None:
+            return self._style_engine.config.mode
+        return "local"
+
+    def _template_ids(self) -> tuple[str, ...]:
+        if self._template_composer is None:
+            return ()
+        return tuple(spec.id for spec in self._template_composer.catalog.templates)
+
+    def _emit_preview_ui(self, state: object) -> None:
+        sink = self._preview_ui_sink
+        if sink is None:
+            return
+        sink(state)  # type: ignore[arg-type]
+
     def _apply_booth_command(self, ctx: AppContext, command: BoothCommand) -> None:
         if isinstance(command, ModeCommand):
-            if self._style_engine is not None:
-                self._style_engine.config.mode = command.mode
-            logger.info("Style routing mode set to %s", command.mode)
-            self._style_mode_override = None
+            if command.mode == "cloud":
+                if not self._event_policy.allow_cloud_style:
+                    self._speak(ctx, CLOUD_STYLE_DISABLED_NOTICE)
+                    self._style_mode_override = "local"
+                    self._cloud_style_panel_open = False
+                else:
+                    self._style_mode_override = "cloud"
+                    self._cloud_style_panel_open = True
+            elif command.mode == "local":
+                self._style_mode_override = "local"
+                self._cloud_style_panel_open = False
+            else:
+                self._style_mode_override = None
+                self._cloud_style_panel_open = False
+            logger.info(
+                "Style routing mode override set to %s (panel_open=%s)",
+                self._style_mode_override,
+                self._cloud_style_panel_open,
+            )
             self._preview_bytes = self._render_preview()
             self._persist_preview_metadata(ctx)
             return
 
         if isinstance(command, StyleCommand):
-            self._current_style = command.style
+            self._active_style = command.style
             mode_for_call = command.mode_override
             self._preview_bytes = self._render_preview(style_mode_override=mode_for_call)
-            if self._style_engine is not None and mode_for_call is None:
-                self._style_mode_override = None
             logger.info("Applied style %r (mode_override=%s)", command.style, mode_for_call)
             self._persist_preview_metadata(ctx)
             return
 
         if isinstance(command, TemplateCommand):
-            self._current_template_id = command.template_id
+            self._active_template_id = command.template_id
             self._preview_bytes = self._render_preview()
             logger.info("Applied template %r", command.template_id)
             self._persist_preview_metadata(ctx)
 
+    def _apply_preview_voice_intent(
+        self,
+        ctx: AppContext,
+        intent: CloudModeVoiceIntent | LocalModeVoiceIntent | StyleVoiceIntent,
+    ) -> None:
+        if isinstance(intent, CloudModeVoiceIntent):
+            if not self._event_policy.allow_cloud_style:
+                self._speak(ctx, CLOUD_STYLE_DISABLED_NOTICE)
+                self._style_mode_override = "local"
+                self._cloud_style_panel_open = False
+            else:
+                self._style_mode_override = "cloud"
+                self._cloud_style_panel_open = True
+            self._preview_bytes = self._render_preview()
+            self._persist_preview_metadata(ctx)
+            return
+
+        if isinstance(intent, LocalModeVoiceIntent):
+            self._style_mode_override = "local"
+            self._cloud_style_panel_open = False
+            self._preview_bytes = self._render_preview()
+            self._persist_preview_metadata(ctx)
+            return
+
+        self._active_style = intent.style
+        self._preview_bytes = self._render_preview()
+        self._persist_preview_metadata(ctx)
+
     def _persist_preview_metadata(self, ctx: AppContext) -> None:
-        backend = ""
-        if self._style_engine is not None:
-            backend = self._style_engine.config.mode
+        mode_label = self._effective_style_mode()
+        backend = self._style_backend_label()
+        override = self._style_mode_override
         self._set_session_field(
             ctx,
-            current_style=self._current_style,
-            style_mode=backend,
-            template_id=self._current_template_id or "",
+            active_style=self._active_style,
+            active_template_id=self._active_template_id or "",
+            style_mode_override=override if override is not None else "",
+            style_mode=mode_label,
+            style_backend=backend,
+            template_id=self._active_template_id or "",
             preview_byte_len=len(self._preview_bytes or b""),
             raw_capture_byte_len=len(self._raw_capture_bytes or b""),
+            raw_image_bytes=len(self._raw_capture_bytes or b""),
         )
 
     def _finalize_session(self, ctx: AppContext) -> None:

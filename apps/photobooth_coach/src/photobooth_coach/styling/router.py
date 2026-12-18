@@ -11,6 +11,9 @@ logger = logging.getLogger(__name__)
 
 _CLOUD_TO_LOCAL: dict[str, str] = {
     "watercolor": "cartoon",
+    "oil_painting": "charcoal",
+    "comic": "cartoon",
+    "vintage_portrait": "bw",
     "sketch": "charcoal",
     "pencil": "charcoal",
 }
@@ -48,6 +51,15 @@ class RoutedStyleEngine:
         effective_mode = mode_override or self.config.mode
         normalized_style = style.strip().lower() or "original"
 
+        if not self.config.allow_cloud and effective_mode == "cloud":
+            applied = self._apply_local(image_bytes, normalized_style)
+            return StyleResult(
+                image_bytes=applied,
+                style_applied=self._local_style_name(normalized_style),
+                backend="local",
+                fallback_reason="cloud_disabled_by_event",
+            )
+
         if effective_mode == "local":
             applied = self._apply_local(image_bytes, normalized_style)
             return StyleResult(
@@ -57,16 +69,30 @@ class RoutedStyleEngine:
             )
 
         if effective_mode == "cloud":
+            if not self.config.allow_cloud:
+                applied = self._apply_local(image_bytes, normalized_style)
+                return StyleResult(
+                    image_bytes=applied,
+                    style_applied=self._local_style_name(normalized_style),
+                    backend="local",
+                    fallback_reason="cloud_disabled_by_event",
+                )
             return self._apply_cloud_with_fallback(image_bytes, normalized_style)
 
         # auto
-        if self._cloud is None or not self._cloud.is_available:
+        if not self.config.allow_cloud or self._cloud is None or not self._cloud.is_available:
             applied = self._apply_local(image_bytes, normalized_style)
+            if not self.config.allow_cloud:
+                reason: str | None = "cloud_disabled_by_event"
+            elif self._cloud is None or not self._cloud.is_available:
+                reason = "cloud_unavailable"
+            else:
+                reason = "cloud_unavailable"
             return StyleResult(
                 image_bytes=applied,
                 style_applied=self._local_style_name(normalized_style),
                 backend="local",
-                fallback_reason="cloud_unavailable",
+                fallback_reason=reason,
             )
         return self._apply_cloud_with_fallback(image_bytes, normalized_style)
 
