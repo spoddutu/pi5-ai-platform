@@ -26,11 +26,19 @@ from photobooth_coach.analyzer import MockPoseAnalyzer
 from photobooth_coach.flow import PhotoBoothCoachFlow
 from photobooth_coach.poses import load_pose_catalog_or_none
 from photobooth_coach.states import PhotoBoothState, photobooth_transition_spec
+from photobooth_coach.styling import (
+    CloudStyleEngine,
+    LocalStyleEngine,
+    RoutedStyleEngine,
+    StyleConfig,
+)
+from photobooth_coach.templates import TemplateComposer, load_template_catalog_or_none
 
 APP_NAME = "photobooth_coach"
 DEFAULT_LOCK = Path.home() / ".pi5-ai-platform" / "photobooth_coach.lock"
 DEFAULT_SESSION_DIR = Path.home() / ".pi5-ai-platform" / "sessions"
 DEFAULT_POSES_DIR = Path.home() / ".pi5-ai-platform" / "poses"
+DEFAULT_TEMPLATES_DIR = Path.home() / ".pi5-ai-platform" / "assets" / "templates"
 
 
 def _venue_probe_for_cli(config: SttConfig) -> float:
@@ -191,6 +199,24 @@ def main(argv: list[str] | None = None) -> int:
         default="mock",
         help="Hardware adapter bundle: desktop mocks (default) or Pi 5 drivers",
     )
+    parser.add_argument(
+        "--templates-dir",
+        type=Path,
+        default=DEFAULT_TEMPLATES_DIR,
+        help="Local SD-card directory with template manifest.json and frame PNGs",
+    )
+    parser.add_argument(
+        "--style-mode",
+        choices=("auto", "cloud", "local"),
+        default="local",
+        help="Photo styling routing mode (default local; cloud falls back when configured)",
+    )
+    parser.add_argument(
+        "--style-timeout-s",
+        type=float,
+        default=8.0,
+        help="Cloud styling timeout in seconds before local fallback",
+    )
     args = parser.parse_args(argv)
 
     stt_config = SttConfig(
@@ -215,6 +241,20 @@ def main(argv: list[str] | None = None) -> int:
     adapters = create_adapters(args.hardware)
     wake_word = adapters.wake_word
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
+    style_config = StyleConfig(
+        mode=args.style_mode,
+        cloud_timeout_s=args.style_timeout_s,
+    )
+    style_engine = RoutedStyleEngine(
+        local=LocalStyleEngine(),
+        config=style_config,
+        cloud=CloudStyleEngine(client=None),
+    )
+    template_catalog = load_template_catalog_or_none(args.templates_dir)
+    template_composer = (
+        TemplateComposer(template_catalog) if template_catalog is not None else None
+    )
+
     analyzer = MockPoseAnalyzer()
     catalog = load_pose_catalog_or_none(args.poses_dir)
     ctx = build_app_context(
@@ -233,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     flow_kwargs = {
         "wake_config": wake_config,
         "pose_catalog": catalog,
+        "style_engine": style_engine,
+        "template_composer": template_composer,
     }
 
     if args.scripted_wake:

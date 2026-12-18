@@ -21,6 +21,16 @@ from pi5_core.vision.health import evaluate_frame_health
 from photobooth_coach.analyzer import PoseAnalyzer
 from photobooth_coach.poses import PoseCatalog, pose_groups_for_display
 from photobooth_coach.states import PhotoBoothState
+from photobooth_coach.styling.commands import (
+    BoothCommand,
+    ModeCommand,
+    StyleCommand,
+    TemplateCommand,
+    parse_booth_command,
+)
+from photobooth_coach.styling.config import StyleMode
+from photobooth_coach.styling.router import RoutedStyleEngine
+from photobooth_coach.templates.composer import TemplateComposer
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +93,8 @@ class PhotoBoothCoachFlow(AppLifecycle):
         analyzer: PoseAnalyzer,
         *,
         pose_catalog: PoseCatalog | None = None,
+        style_engine: RoutedStyleEngine | None = None,
+        template_composer: TemplateComposer | None = None,
         wake_config: WakeWordConfig | None = None,
         audio_cooldown_seconds: float = 0.0,
         listen_timeout_seconds: float = 8.0,
@@ -91,6 +103,8 @@ class PhotoBoothCoachFlow(AppLifecycle):
     ) -> None:
         self._analyzer = analyzer
         self._pose_catalog = pose_catalog
+        self._style_engine = style_engine
+        self._template_composer = template_composer
         self._wake_config = wake_config or WakeWordConfig(phrases=("hey coach",))
         self._audio_cooldown_seconds = audio_cooldown_seconds
         self._listen_timeout_seconds = listen_timeout_seconds
@@ -101,6 +115,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._flow_lock = threading.Lock()
         self._on_wake_handler: Callable[[BusEvent], None] | None = None
         self._ignored_wake_count = 0
+        self._raw_capture_bytes: bytes | None = None
+        self._preview_bytes: bytes | None = None
+        self._current_style = "original"
+        self._current_template_id: str | None = None
+        self._style_mode_override: StyleMode | None = None
 
     @property
     def ignored_wake_count(self) -> int:
@@ -328,13 +347,20 @@ class PhotoBoothCoachFlow(AppLifecycle):
 
         self._transition(sm, PhotoBoothState.CAPTURING.value)
         captured = self._capture_frame(ctx.camera)
+        self._raw_capture_bytes = bytes(captured.jpeg_bytes)
+        self._current_style = "original"
+        self._current_template_id = None
+        self._style_mode_override = None
+        self._preview_bytes = self._render_preview()
         self._set_session_field(ctx, last_cue=cue, last_issue=CameraIssue.NONE.value)
         self._increment_photo_count(ctx)
+        self._persist_preview_metadata(ctx)
         self._transition(sm, PhotoBoothState.SHOWING_QR_SHARE.value)
         logger.info(
-            "Captured photo bytes=%s photo_count=%s",
+            "Captured photo bytes=%s photo_count=%s preview_bytes=%s",
             len(captured.jpeg_bytes),
             self._photo_count(ctx),
+            len(self._preview_bytes or b""),
         )
         return True
 
@@ -342,6 +368,33 @@ class PhotoBoothCoachFlow(AppLifecycle):
         sm = ctx.state_machine
         if sm.current_state != PhotoBoothState.SHOWING_QR_SHARE.value:
             self._transition(sm, PhotoBoothState.SHOWING_QR_SHARE.value)
+        self._show_qr_share_view(ctx)
+
+        self._transition(sm, PhotoBoothState.AWAITING_SHARE_CHOICE.value)
+        self._speak(
+            ctx,
+            "Scan the QR code to share via mail, AirDrop, or download. "
+            'Say "More Photos" or "Done" when finished.',
+        )
+        while True:
+            result = self._listen(ctx, timeout_seconds=self._qr_choice_timeout_seconds)
+            intent = _intent_from_result(result)
+            if intent == "more_photos":
+                return "more_photos"
+            if intent == "done" or result.timed_out or not result.has_response:
+                return "done"
+            normalized = (result.text or "").lower()
+            if "more" in normalized and "photo" in normalized:
+                return "more_photos"
+
+            command = parse_booth_command(result.text)
+            if command is not None:
+                self._apply_booth_command(ctx, command)
+                self._show_qr_share_view(ctx)
+                continue
+            return "done"
+
+    def _show_qr_share_view(self, ctx: AppContext) -> None:
         display = ctx.display
         photo_count = self._photo_count(ctx)
         if display is not None:
@@ -353,22 +406,63 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 )
             )
 
-        self._transition(sm, PhotoBoothState.AWAITING_SHARE_CHOICE.value)
-        self._speak(
+    def _render_preview(self, *, style_mode_override: StyleMode | None = None) -> bytes:
+        if self._raw_capture_bytes is None:
+            return b""
+        styled = self._raw_capture_bytes
+        if self._style_engine is not None:
+            mode_override = style_mode_override or self._style_mode_override
+            result = self._style_engine.apply(
+                styled,
+                self._current_style,
+                mode_override=mode_override,
+            )
+            styled = result.image_bytes
+        if self._template_composer is not None and self._current_template_id:
+            styled = self._template_composer.compose(
+                styled,
+                template_id=self._current_template_id,
+            )
+        return styled
+
+    def _apply_booth_command(self, ctx: AppContext, command: BoothCommand) -> None:
+        if isinstance(command, ModeCommand):
+            if self._style_engine is not None:
+                self._style_engine.config.mode = command.mode
+            logger.info("Style routing mode set to %s", command.mode)
+            self._style_mode_override = None
+            self._preview_bytes = self._render_preview()
+            self._persist_preview_metadata(ctx)
+            return
+
+        if isinstance(command, StyleCommand):
+            self._current_style = command.style
+            mode_for_call = command.mode_override
+            self._preview_bytes = self._render_preview(style_mode_override=mode_for_call)
+            if self._style_engine is not None and mode_for_call is None:
+                self._style_mode_override = None
+            logger.info("Applied style %r (mode_override=%s)", command.style, mode_for_call)
+            self._persist_preview_metadata(ctx)
+            return
+
+        if isinstance(command, TemplateCommand):
+            self._current_template_id = command.template_id
+            self._preview_bytes = self._render_preview()
+            logger.info("Applied template %r", command.template_id)
+            self._persist_preview_metadata(ctx)
+
+    def _persist_preview_metadata(self, ctx: AppContext) -> None:
+        backend = ""
+        if self._style_engine is not None:
+            backend = self._style_engine.config.mode
+        self._set_session_field(
             ctx,
-            "Scan the QR code to share via mail, AirDrop, or download. "
-            'Say "More Photos" or "Done" when finished.',
+            current_style=self._current_style,
+            style_mode=backend,
+            template_id=self._current_template_id or "",
+            preview_byte_len=len(self._preview_bytes or b""),
+            raw_capture_byte_len=len(self._raw_capture_bytes or b""),
         )
-        result = self._listen(ctx, timeout_seconds=self._qr_choice_timeout_seconds)
-        intent = _intent_from_result(result)
-        if intent == "more_photos":
-            return "more_photos"
-        if intent == "done" or result.timed_out or not result.has_response:
-            return "done"
-        normalized = (result.text or "").lower()
-        if "more" in normalized and "photo" in normalized:
-            return "more_photos"
-        return "done"
 
     def _finalize_session(self, ctx: AppContext) -> None:
         sm = ctx.state_machine
