@@ -869,6 +869,95 @@ class PhotoBoothCoachFlow(AppLifecycle):
         if sm.can_transition(PhotoBoothState.STOPPED.value):
             PhotoBoothCoachFlow._transition(sm, PhotoBoothState.STOPPED.value)
 
+    def prepare_interactive_session(self, ctx: AppContext) -> None:
+        """Initialize session store and audio for stdin-driven runs (no wake word)."""
+        self._coordinator = AudioCoordinator(
+            ctx.wake_word,
+            ctx.speech,
+            cooldown_seconds=self._audio_cooldown_seconds,
+            **(
+                {"sleep_fn": self._sleep_fn}
+                if self._sleep_fn is not None
+                else {}
+            ),
+        )
+        ctx.store.get_or_create(
+            ctx.app_name,
+            ctx.session_id,
+            initial_state=PhotoBoothState.IDLE.value,
+            initial_data={
+                "last_cue": "",
+                "last_issue": CameraIssue.NONE.value,
+                "photo_count": 0,
+                "wake_phrase": "interactive",
+            },
+        )
+        self._transition(ctx.state_machine, PhotoBoothState.SESSION_OPEN.value)
+
+    def capture_interactive_shot(self, ctx: AppContext) -> bool:
+        """Capture one frame into ``raw/shot_NNN.jpg`` and refresh ``preview/current.jpg``."""
+        sm = ctx.state_machine
+        state = sm.current_state
+        if state == PhotoBoothState.SESSION_OPEN.value:
+            self._transition(sm, PhotoBoothState.POSITIONING_X_MARK.value)
+        elif state in (
+            PhotoBoothState.SHOWING_QR_SHARE.value,
+            PhotoBoothState.AWAITING_SHARE_CHOICE.value,
+        ):
+            self._transition(sm, PhotoBoothState.POSITIONING_X_MARK.value)
+        self._transition(sm, PhotoBoothState.CAPTURING.value)
+        captured = self._capture_frame(ctx.camera)
+        if captured.issue is not CameraIssue.NONE or len(captured.jpeg_bytes) == 0:
+            logger.warning(
+                "Interactive capture failed: issue=%s bytes=%s",
+                captured.issue.value,
+                len(captured.jpeg_bytes),
+            )
+            self._transition(sm, PhotoBoothState.IDLE.value)
+            return False
+
+        photo_index = self._photo_count(ctx) + 1
+        self._raw_capture_bytes = bytes(captured.jpeg_bytes)
+        self._active_style = "original"
+        self._active_template_id = None
+        self._style_mode_override = None
+        self._cloud_style_panel_open = False
+        self._edit_settings = EditSettings()
+        gallery = self._ensure_gallery(ctx)
+        self._current_shot_id = f"shot_{photo_index:03d}"
+        gallery.write_raw_shot(self._current_shot_id, self._raw_capture_bytes)
+        self._refresh_preview_and_disk(ctx)
+        self._increment_photo_count(ctx)
+        self._persist_preview_metadata(ctx)
+        self._transition(sm, PhotoBoothState.SHOWING_QR_SHARE.value)
+        self._show_qr_share_view(ctx)
+        logger.info(
+            "Interactive capture shot=%s bytes=%s preview_bytes=%s",
+            self._current_shot_id,
+            len(self._raw_capture_bytes),
+            len(self._preview_bytes or b""),
+        )
+        return True
+
+    def dispatch_interactive_line(self, ctx: AppContext, line: str) -> str | None:
+        """Apply one stdin/touch command; return ``more_photos``, ``done``, or ``None``."""
+        routed = self._drain_display_commands(ctx)
+        if routed == "more_photos":
+            return "more_photos"
+        if routed == "done":
+            return "done"
+
+        command = parse_booth_command(line)
+        if command is None:
+            return None
+        result = self._apply_booth_command(ctx, command)
+        if result == "more_photos":
+            return "more_photos"
+        if result == "done":
+            return "done"
+        self._show_qr_share_view(ctx)
+        return None
+
     def enqueue_display_command(self, command: str) -> None:
         queue = self._display_command_queue
         if queue is not None:

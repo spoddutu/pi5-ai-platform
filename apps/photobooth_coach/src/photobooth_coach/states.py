@@ -53,6 +53,7 @@ def photobooth_transition_spec() -> TransitionSpec:
         PhotoBoothState.SESSION_OPEN.value: frozenset(
             {
                 PhotoBoothState.AWAITING_POSE_PREFERENCE.value,
+                PhotoBoothState.POSITIONING_X_MARK.value,
                 PhotoBoothState.IDLE.value,
                 PhotoBoothState.STOPPED.value,
             }
@@ -125,6 +126,7 @@ def photobooth_transition_spec() -> TransitionSpec:
         PhotoBoothState.SHOWING_QR_SHARE.value: frozenset(
             {
                 PhotoBoothState.AWAITING_SHARE_CHOICE.value,
+                PhotoBoothState.POSITIONING_X_MARK.value,
                 PhotoBoothState.IDLE.value,
                 PhotoBoothState.STOPPED.value,
             }

@@ -30,6 +30,7 @@ from photobooth_coach.gallery import DEFAULT_GALLERY_ROOT
 from photobooth_coach.gallery_server import GalleryServer
 from photobooth_coach.event_profile import resolve_event_policy
 from photobooth_coach.flow import PhotoBoothCoachFlow
+from photobooth_coach.interactive import run_interactive_session
 from photobooth_coach.poses import load_pose_catalog_or_none
 from photobooth_coach.states import PhotoBoothState, photobooth_transition_spec
 from photobooth_coach.styling import (
@@ -172,6 +173,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit one mock wake event after startup, then exit on teardown",
     )
     parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Stdin command mode: capture once, then apply template/style/edit commands",
+    )
+    parser.add_argument(
+        "--commands-file",
+        type=Path,
+        default=None,
+        help="Read interactive commands from a file instead of stdin (requires --interactive)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -256,6 +268,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Public base URL for gallery links (defaults to http://<gallery-host>:<gallery-port>)",
     )
     args = parser.parse_args(argv)
+
+    if args.commands_file is not None and not args.interactive:
+        parser.error("--commands-file requires --interactive")
+    if args.interactive and args.scripted_wake:
+        parser.error("--interactive cannot be combined with --scripted-wake")
 
     event_policy = resolve_event_policy(
         profile_path=args.event_profile,
@@ -353,7 +370,36 @@ def main(argv: list[str] | None = None) -> int:
         "display_command_queue": display_command_queue,
     }
 
-    if args.scripted_wake:
+    if args.interactive:
+
+        class InteractiveFlow(PhotoBoothCoachFlow):
+            def __init__(
+                self,
+                analyzer: MockPoseAnalyzer,
+                *,
+                commands_file: Path | None = None,
+                **kwargs: object,
+            ) -> None:
+                super().__init__(analyzer, **kwargs)  # type: ignore[arg-type]
+                self._commands_file = commands_file
+
+            def start(self, c: AppContext) -> None:
+                run_interactive_session(
+                    self,
+                    c,
+                    commands_file=self._commands_file,
+                    request_stop=runner.request_stop,
+                )
+
+            def stop(self, c: AppContext) -> None:
+                self._transition_to_stopped(c.state_machine)
+
+        lifecycle = InteractiveFlow(
+            analyzer,
+            commands_file=args.commands_file,
+            **flow_kwargs,
+        )
+    elif args.scripted_wake:
 
         class ScriptedFlow(PhotoBoothCoachFlow):
             def start(self, c: AppContext) -> None:
@@ -375,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                 runner.request_stop("scripted_wake_complete")
 
-        lifecycle: PhotoBoothCoachFlow = ScriptedFlow(analyzer, **flow_kwargs)
+        lifecycle = ScriptedFlow(analyzer, **flow_kwargs)
     else:
         lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
 
