@@ -939,8 +939,18 @@ class PhotoBoothCoachFlow(AppLifecycle):
         )
         return True
 
+    def _ensure_share_choice_state_for_commands(self, ctx: AppContext) -> None:
+        """Match the voice QR loop so ``_speak`` (e.g. cloud-lock notice) is a legal transition."""
+        sm = ctx.state_machine
+        target = PhotoBoothState.AWAITING_SHARE_CHOICE.value
+        if sm.current_state == target:
+            return
+        if sm.can_transition(target):
+            self._transition(sm, target)
+
     def dispatch_interactive_line(self, ctx: AppContext, line: str) -> str | None:
         """Apply one stdin/touch command; return ``more_photos``, ``done``, or ``None``."""
+        self._ensure_share_choice_state_for_commands(ctx)
         routed = self._drain_display_commands(ctx)
         if routed == "more_photos":
             return "more_photos"

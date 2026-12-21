@@ -221,3 +221,29 @@ def test_interactive_commands_update_preview_and_share_session(
     assert "[Cloud AI Styles]" not in captured.out
 
     flow.stop(ctx)
+
+
+def test_interactive_mode_cloud_blocked_does_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``mode:cloud`` with cloud disabled used to call ``_speak`` from ``showing_qr_share``."""
+    templates_dir = _templates_dir(tmp_path)
+    flow, ctx = _build_flow_and_ctx(tmp_path, templates_dir=templates_dir)
+    raw_jpeg = _rgb_jpeg()
+    ctx.camera = MockCameraService(frames=[_healthy_frame(raw_jpeg), _healthy_frame(raw_jpeg)])
+    ctx.camera.open()
+
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO("\n".join(["mode:cloud", "style:bw", "done"])),
+    )
+    run_interactive_session(flow, ctx, commands_file=None)
+
+    assert flow._style_mode_override == "local"
+    assert flow._cloud_style_panel_open is False
+    assert ctx.state_machine.current_state in (
+        PhotoBoothState.SHOWING_QR_SHARE.value,
+        PhotoBoothState.AWAITING_SHARE_CHOICE.value,
+        PhotoBoothState.SPEAKING.value,
+    )
+    flow.stop(ctx)
