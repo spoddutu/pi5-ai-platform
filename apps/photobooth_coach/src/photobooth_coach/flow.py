@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
+from queue import Empty, Queue
 from typing import Any, Callable
 
 from pi5_core.audio import SpeechInput, WakeWordConfig
@@ -29,9 +32,16 @@ from photobooth_coach.display.preview_share import (
 from photobooth_coach.event_profile import EventPolicy
 from photobooth_coach.poses import PoseCatalog, pose_groups_for_display
 from photobooth_coach.states import PhotoBoothState
+from photobooth_coach.editing import EditSettings, PhotoEditor, adjust_edit_settings
+from photobooth_coach.gallery import DEFAULT_GALLERY_ROOT, SessionGallery
 from photobooth_coach.styling.commands import (
     BoothCommand,
+    DoneCommand,
+    EditActionCommand,
+    EditAdjustCommand,
     ModeCommand,
+    MorePhotosCommand,
+    SaveVariantCommand,
     StyleCommand,
     TemplateCommand,
     parse_booth_command,
@@ -40,7 +50,14 @@ from photobooth_coach.styling.config import StyleMode
 from photobooth_coach.styling.router import RoutedStyleEngine, StyleResult
 from photobooth_coach.styling.voice_intents import (
     CloudModeVoiceIntent,
+    EditBrighterVoiceIntent,
+    EditFlipVoiceIntent,
+    EditResetVoiceIntent,
+    EditRotateVoiceIntent,
+    EditWarmerVoiceIntent,
+    EditZoomInVoiceIntent,
     LocalModeVoiceIntent,
+    PreviewVoiceIntent,
     StyleVoiceIntent,
     parse_preview_voice_intent,
 )
@@ -114,6 +131,10 @@ class PhotoBoothCoachFlow(AppLifecycle):
         template_composer: TemplateComposer | None = None,
         event_policy: EventPolicy | None = None,
         preview_ui_sink: PreviewUiSink | None = None,
+        photo_editor: PhotoEditor | None = None,
+        gallery_base_url: str = "http://127.0.0.1:8877",
+        gallery_root: Path | None = None,
+        display_command_queue: Queue[str] | None = None,
         wake_config: WakeWordConfig | None = None,
         audio_cooldown_seconds: float = 0.0,
         listen_timeout_seconds: float = 8.0,
@@ -126,6 +147,10 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._template_composer = template_composer
         self._event_policy = (event_policy or EventPolicy()).with_cloud_locks_enforced()
         self._preview_ui_sink = preview_ui_sink
+        self._photo_editor = photo_editor or PhotoEditor()
+        self._gallery_base_url = gallery_base_url.rstrip("/")
+        self._gallery_root = gallery_root or DEFAULT_GALLERY_ROOT
+        self._display_command_queue = display_command_queue
         self._wake_config = wake_config or WakeWordConfig(phrases=("hey coach",))
         self._audio_cooldown_seconds = audio_cooldown_seconds
         self._listen_timeout_seconds = listen_timeout_seconds
@@ -143,6 +168,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._style_mode_override: StyleMode | None = None
         self._last_style_result: StyleResult | None = None
         self._cloud_style_panel_open = False
+        self._edit_settings = EditSettings()
+        self._session_gallery: SessionGallery | None = None
+        self._current_shot_id: str = ""
+        self._pending_gallery_session_id: str | None = None
+        self._preview_image_path: str | None = None
 
     @property
     def ignored_wake_count(self) -> int:
@@ -235,6 +265,7 @@ class PhotoBoothCoachFlow(AppLifecycle):
             self._flow_lock.release()
 
     def _run_wake_cycle(self, ctx: AppContext, wake: WakeEvent) -> None:
+        self._apply_pending_session_rotation(ctx)
         sm = ctx.state_machine
         self._transition(sm, PhotoBoothState.SESSION_OPEN.value, context={"wake_phrase": wake.phrase})
         self._set_session_field(ctx, wake_phrase=wake.phrase, photo_count=0)
@@ -375,7 +406,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._active_template_id = None
         self._style_mode_override = None
         self._cloud_style_panel_open = False
-        self._preview_bytes = self._render_preview()
+        self._edit_settings = EditSettings()
+        gallery = self._ensure_gallery(ctx)
+        self._current_shot_id = f"shot_{photo_index:03d}"
+        gallery.write_raw_shot(self._current_shot_id, self._raw_capture_bytes)
+        self._refresh_preview_and_disk(ctx)
         self._set_session_field(
             ctx,
             raw_image_bytes=len(self._raw_capture_bytes),
@@ -401,10 +436,16 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._transition(sm, PhotoBoothState.AWAITING_SHARE_CHOICE.value)
         self._speak(
             ctx,
-            "Scan the QR code to share via mail, AirDrop, or download. "
-            'Say "More Photos" or "Done" when finished.',
+            "Adjust your photo with styles, templates, or edits. "
+            'Say "save variant", "More Photos", or "Done" when finished.',
         )
         while True:
+            routed = self._drain_display_commands(ctx)
+            if routed == "more_photos":
+                return "more_photos"
+            if routed == "done":
+                return "done"
+
             result = self._listen(ctx, timeout_seconds=self._qr_choice_timeout_seconds)
             intent = _intent_from_result(result)
             if intent == "more_photos":
@@ -415,15 +456,19 @@ class PhotoBoothCoachFlow(AppLifecycle):
             if "more" in normalized and "photo" in normalized:
                 return "more_photos"
 
-            voice_intent = parse_preview_voice_intent(result.text)
-            if voice_intent is not None:
-                self._apply_preview_voice_intent(ctx, voice_intent)
+            command = parse_booth_command(result.text)
+            if command is not None:
+                routed_command = self._apply_booth_command(ctx, command)
+                if routed_command == "more_photos":
+                    return "more_photos"
+                if routed_command == "done":
+                    return "done"
                 self._show_qr_share_view(ctx)
                 continue
 
-            command = parse_booth_command(result.text)
-            if command is not None:
-                self._apply_booth_command(ctx, command)
+            voice_intent = parse_preview_voice_intent(result.text)
+            if voice_intent is not None:
+                self._apply_preview_voice_intent(ctx, voice_intent)
                 self._show_qr_share_view(ctx)
                 continue
             return "done"
@@ -448,14 +493,24 @@ class PhotoBoothCoachFlow(AppLifecycle):
             style_backend=self._style_backend_label(),
         )
         self._emit_preview_ui(ui_state)
+        gallery = self._session_gallery
+        variant_paths = tuple(
+            str(path) for path in (gallery.variant_export_paths() if gallery else ())
+        )
+        variant_count = len(variant_paths)
+        preview_url = gallery.preview_image_url if gallery is not None else None
         present_preview_share(
             display,
             PhotoboothPreviewShareView(
-                qr_payload=f"photobooth://session/{ctx.session_id}/photo/{photo_count}",
                 share_options=SHARE_OPTIONS,
                 photo_count=photo_count,
                 touch_commands=touch_commands,
                 preview_state=ui_state,
+                preview_image_path=self._preview_image_path,
+                preview_image_url=preview_url,
+                saved_variant_paths=variant_paths,
+                variant_count=variant_count,
+                show_gallery_qr=False,
             ),
         )
 
@@ -466,14 +521,21 @@ class PhotoBoothCoachFlow(AppLifecycle):
             return self._style_mode_override
         return self._event_policy.style_mode
 
+    def _raw_bytes_for_render(self) -> bytes:
+        if self._session_gallery is not None and self._current_shot_id:
+            return self._session_gallery.read_raw_shot(self._current_shot_id)
+        return self._raw_capture_bytes or b""
+
     def _render_preview(self, *, style_mode_override: StyleMode | None = None) -> bytes:
-        if self._raw_capture_bytes is None:
+        raw_bytes = self._raw_bytes_for_render()
+        if not raw_bytes:
             return b""
-        styled = self._raw_capture_bytes
+        edited = self._photo_editor.apply(raw_bytes, self._edit_settings)
+        styled = edited
         if self._style_engine is not None:
             mode_for_apply = self._effective_style_mode(style_mode_override)
             result = self._style_engine.apply(
-                self._raw_capture_bytes,
+                edited,
                 self._active_style,
                 mode_override=mode_for_apply,
             )
@@ -485,6 +547,13 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 template_id=self._active_template_id,
             )
         return styled
+
+    def _refresh_preview_and_disk(self, ctx: AppContext) -> None:
+        self._preview_bytes = self._render_preview()
+        gallery = self._ensure_gallery(ctx)
+        preview_path = gallery.write_preview(self._preview_bytes or b"")
+        self._preview_image_path = str(preview_path)
+        self._persist_preview_metadata(ctx)
 
     def _style_backend_label(self) -> str:
         if self._last_style_result is not None:
@@ -504,7 +573,27 @@ class PhotoBoothCoachFlow(AppLifecycle):
             return
         sink(state)  # type: ignore[arg-type]
 
-    def _apply_booth_command(self, ctx: AppContext, command: BoothCommand) -> None:
+    def _apply_booth_command(self, ctx: AppContext, command: BoothCommand) -> str | None:
+        if isinstance(command, MorePhotosCommand):
+            return "more_photos"
+        if isinstance(command, DoneCommand):
+            return "done"
+        if isinstance(command, SaveVariantCommand):
+            self._save_current_variant(ctx)
+            return None
+        if isinstance(command, EditAdjustCommand):
+            self._edit_settings = adjust_edit_settings(
+                self._edit_settings,
+                command.setting,
+                command.value,
+            )
+            self._refresh_preview_and_disk(ctx)
+            return None
+        if isinstance(command, EditActionCommand):
+            self._apply_edit_action(command.action)
+            self._refresh_preview_and_disk(ctx)
+            return None
+
         if isinstance(command, ModeCommand):
             if command.mode == "cloud":
                 if not self._event_policy.allow_cloud_style:
@@ -525,29 +614,57 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 self._style_mode_override,
                 self._cloud_style_panel_open,
             )
-            self._preview_bytes = self._render_preview()
-            self._persist_preview_metadata(ctx)
-            return
+            self._refresh_preview_and_disk(ctx)
+            return None
 
         if isinstance(command, StyleCommand):
             self._active_style = command.style
             mode_for_call = command.mode_override
             self._preview_bytes = self._render_preview(style_mode_override=mode_for_call)
+            gallery = self._ensure_gallery(ctx)
+            preview_path = gallery.write_preview(self._preview_bytes or b"")
+            self._preview_image_path = str(preview_path)
             logger.info("Applied style %r (mode_override=%s)", command.style, mode_for_call)
             self._persist_preview_metadata(ctx)
-            return
+            return None
 
         if isinstance(command, TemplateCommand):
             self._active_template_id = command.template_id
-            self._preview_bytes = self._render_preview()
+            self._refresh_preview_and_disk(ctx)
             logger.info("Applied template %r", command.template_id)
-            self._persist_preview_metadata(ctx)
+            return None
+        return None
 
     def _apply_preview_voice_intent(
         self,
         ctx: AppContext,
-        intent: CloudModeVoiceIntent | LocalModeVoiceIntent | StyleVoiceIntent,
+        intent: PreviewVoiceIntent,
     ) -> None:
+        if isinstance(intent, EditBrighterVoiceIntent):
+            self._edit_settings = adjust_edit_settings(self._edit_settings, "brightness", 1.2)
+            self._refresh_preview_and_disk(ctx)
+            return
+        if isinstance(intent, EditWarmerVoiceIntent):
+            self._edit_settings = adjust_edit_settings(self._edit_settings, "warmth", 0.2)
+            self._refresh_preview_and_disk(ctx)
+            return
+        if isinstance(intent, EditRotateVoiceIntent):
+            self._apply_edit_action("rotate_90")
+            self._refresh_preview_and_disk(ctx)
+            return
+        if isinstance(intent, EditFlipVoiceIntent):
+            self._apply_edit_action("flip_h")
+            self._refresh_preview_and_disk(ctx)
+            return
+        if isinstance(intent, EditZoomInVoiceIntent):
+            self._edit_settings = adjust_edit_settings(self._edit_settings, "zoom", 1.2)
+            self._refresh_preview_and_disk(ctx)
+            return
+        if isinstance(intent, EditResetVoiceIntent):
+            self._edit_settings = EditSettings()
+            self._refresh_preview_and_disk(ctx)
+            return
+
         if isinstance(intent, CloudModeVoiceIntent):
             if not self._event_policy.allow_cloud_style:
                 self._speak(ctx, CLOUD_STYLE_DISABLED_NOTICE)
@@ -556,20 +673,18 @@ class PhotoBoothCoachFlow(AppLifecycle):
             else:
                 self._style_mode_override = "cloud"
                 self._cloud_style_panel_open = True
-            self._preview_bytes = self._render_preview()
-            self._persist_preview_metadata(ctx)
+            self._refresh_preview_and_disk(ctx)
             return
 
         if isinstance(intent, LocalModeVoiceIntent):
             self._style_mode_override = "local"
             self._cloud_style_panel_open = False
-            self._preview_bytes = self._render_preview()
-            self._persist_preview_metadata(ctx)
+            self._refresh_preview_and_disk(ctx)
             return
 
-        self._active_style = intent.style
-        self._preview_bytes = self._render_preview()
-        self._persist_preview_metadata(ctx)
+        if isinstance(intent, StyleVoiceIntent):
+            self._active_style = intent.style
+            self._refresh_preview_and_disk(ctx)
 
     def _persist_preview_metadata(self, ctx: AppContext) -> None:
         mode_label = self._effective_style_mode()
@@ -590,11 +705,13 @@ class PhotoBoothCoachFlow(AppLifecycle):
 
     def _finalize_session(self, ctx: AppContext) -> None:
         sm = ctx.state_machine
+        self._show_gallery_done_view(ctx)
         self._speak(ctx, GOODBYE_TEXT)
         if ctx.display is not None:
             ctx.display.clear()
         self._transition(sm, PhotoBoothState.IDLE.value)
         self._persist_session_summary(ctx)
+        self._pending_gallery_session_id = str(uuid.uuid4())
 
     def _handle_unhealthy_frame(self, ctx: AppContext, issue: CameraIssue) -> None:
         sm = ctx.state_machine
@@ -751,3 +868,128 @@ class PhotoBoothCoachFlow(AppLifecycle):
             return
         if sm.can_transition(PhotoBoothState.STOPPED.value):
             PhotoBoothCoachFlow._transition(sm, PhotoBoothState.STOPPED.value)
+
+    def enqueue_display_command(self, command: str) -> None:
+        queue = self._display_command_queue
+        if queue is not None:
+            queue.put(command)
+
+    def _drain_display_commands(self, ctx: AppContext) -> str | None:
+        queue = self._display_command_queue
+        if queue is None:
+            return None
+        routed: str | None = None
+        while True:
+            try:
+                raw = queue.get_nowait()
+            except Empty:
+                break
+            command = parse_booth_command(raw)
+            if command is not None:
+                result = self._apply_booth_command(ctx, command)
+                if result in ("more_photos", "done"):
+                    routed = result
+                    continue
+                self._show_qr_share_view(ctx)
+                continue
+            if raw in ("more_photos", "done"):
+                routed = raw
+        return routed
+
+    def _ensure_gallery(self, ctx: AppContext) -> SessionGallery:
+        if self._session_gallery is None or self._session_gallery.session_id != ctx.session_id:
+            self._session_gallery = SessionGallery(
+                ctx.session_id,
+                base_url=self._gallery_base_url,
+                root=self._gallery_root,
+            )
+        return self._session_gallery
+
+    def _apply_pending_session_rotation(self, ctx: AppContext) -> None:
+        if self._pending_gallery_session_id is None:
+            return
+        ctx.session_id = self._pending_gallery_session_id
+        self._pending_gallery_session_id = None
+        self._session_gallery = None
+
+    def _apply_edit_action(self, action: str) -> None:
+        if action == "auto":
+            self._edit_settings = EditSettings(
+                **{**self._edit_settings.__dict__, "auto_enhance": True}
+            )
+        elif action == "reset":
+            self._edit_settings = EditSettings()
+        elif action == "rotate_90":
+            self._edit_settings = EditSettings(
+                **{
+                    **self._edit_settings.__dict__,
+                    "rotate_deg": (self._edit_settings.rotate_deg + 90) % 360,
+                }
+            )
+        elif action == "flip_h":
+            self._edit_settings = EditSettings(
+                **{
+                    **self._edit_settings.__dict__,
+                    "flip_horizontal": not self._edit_settings.flip_horizontal,
+                }
+            )
+
+    def _save_current_variant(self, ctx: AppContext) -> None:
+        gallery = self._ensure_gallery(ctx)
+        if not self._current_shot_id or not self._preview_bytes:
+            return
+        gallery.add_variant(
+            shot_id=self._current_shot_id,
+            template_id=self._active_template_id or "none",
+            style=self._active_style,
+            image_bytes=self._preview_bytes,
+        )
+
+    def _show_gallery_done_view(self, ctx: AppContext) -> None:
+        display = ctx.display
+        gallery = self._session_gallery
+        if display is None or gallery is None:
+            return
+        summary = gallery.to_summary()
+        variant_count = summary["variant_count"]
+        gallery_url = summary["gallery_url"]
+        logger.info(
+            "Gallery complete session=%s variants=%s url=%s qr_ref=gallery",
+            gallery.session_id,
+            variant_count,
+            gallery_url,
+        )
+        self._speak(
+            ctx,
+            f"Saved {variant_count} variants. Scan the gallery QR to download your photos.",
+        )
+        touch_commands = touch_commands_for_preview(
+            allow_cloud_style=self._event_policy.allow_cloud_style,
+            cloud_panel_open=False,
+            template_ids=self._template_ids(),
+        )
+        ui_state = build_preview_ui_state(
+            allow_cloud_style=self._event_policy.allow_cloud_style,
+            cloud_panel_open=False,
+            template_ids=self._template_ids(),
+            active_style=self._active_style,
+            active_template_id=self._active_template_id,
+            style_backend=self._style_backend_label(),
+        )
+        variant_paths = tuple(str(path) for path in gallery.variant_export_paths())
+        present_preview_share(
+            display,
+            PhotoboothPreviewShareView(
+                share_options=SHARE_OPTIONS,
+                photo_count=self._photo_count(ctx),
+                touch_commands=touch_commands,
+                preview_state=ui_state,
+                preview_image_path=self._preview_image_path,
+                preview_image_url=gallery.preview_image_url,
+                saved_variant_paths=variant_paths,
+                variant_count=variant_count,
+                show_gallery_qr=True,
+                qr_payload=gallery_url,
+                gallery_url=gallery_url,
+            ),
+        )

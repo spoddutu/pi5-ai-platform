@@ -31,11 +31,17 @@ class PreviewUiState:
 
 @dataclass(frozen=True)
 class PhotoboothPreviewShareView:
-    qr_payload: str
     share_options: tuple[str, ...]
     photo_count: int
     touch_commands: tuple[str, ...]
     preview_state: PreviewUiState
+    preview_image_path: str | None = None
+    preview_image_url: str | None = None
+    saved_variant_paths: tuple[str, ...] = ()
+    variant_count: int = 0
+    show_gallery_qr: bool = False
+    qr_payload: str = ""
+    gallery_url: str | None = None
 
 
 PreviewUiSink = Callable[[PreviewUiState], None]
@@ -54,7 +60,21 @@ def touch_commands_for_preview(
             commands.extend(f"style:{style_id}" for style_id in CLOUD_STYLE_IDS)
             commands.append("mode:local")
     commands.extend(f"template:{tid}" for tid in template_ids)
-    commands.extend(("more_photos", "done"))
+    commands.extend(
+        (
+            "edit:brightness:1.2",
+            "edit:contrast:1.1",
+            "edit:warmth:0.2",
+            "edit:auto",
+            "edit:rotate:90",
+            "edit:flip:h",
+            "edit:zoom:1.2",
+            "edit:reset",
+            "save_variant",
+            "more_photos",
+            "done",
+        )
+    )
     return tuple(commands)
 
 
@@ -109,9 +129,10 @@ def present_preview_share(display: object, view: PhotoboothPreviewShareView) -> 
     show_qr = getattr(display, "show_qr_share", None)
     if not callable(show_qr):
         return
+    qr_payload = view.qr_payload if view.show_gallery_qr else "preview-only"
     show_qr(
         QrShareView(
-            qr_payload=view.qr_payload,
+            qr_payload=qr_payload,
             share_options=merged_options,
             photo_count=view.photo_count,
         )

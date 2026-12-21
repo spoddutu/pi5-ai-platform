@@ -90,7 +90,12 @@ def _flow(
             camera=camera,
         )
     catalog = load_pose_catalog(sample_poses_dir)
-    flow = PhotoBoothCoachFlow(analyzer, pose_catalog=catalog)
+    flow = PhotoBoothCoachFlow(
+        analyzer,
+        pose_catalog=catalog,
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
+    )
     return flow, ctx
 
 
@@ -331,6 +336,8 @@ def test_qr_timeout_returns_idle(tmp_path: Path, sample_poses_dir: Path) -> None
         pose_catalog=load_pose_catalog(sample_poses_dir),
         qr_choice_timeout_seconds=0.01,
         listen_timeout_seconds=0.01,
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
     )
 
     flow.start(ctx)

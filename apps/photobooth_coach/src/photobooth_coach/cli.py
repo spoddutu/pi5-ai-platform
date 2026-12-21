@@ -4,6 +4,7 @@ import argparse
 import logging
 import uuid
 from pathlib import Path
+from queue import Queue
 
 from pi5_core.audio import (
     RoutedSpeechInput,
@@ -23,7 +24,10 @@ from pi5_core.runtime import AppContext, InMemoryEventBus, SingleAppRunner
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
 from photobooth_coach.analyzer import MockPoseAnalyzer
+from photobooth_coach.display.photobooth_display import PhotoboothDisplay
 from photobooth_coach.display.preview_share import PreviewUiState, format_preview_ui_lines
+from photobooth_coach.gallery import DEFAULT_GALLERY_ROOT
+from photobooth_coach.gallery_server import GalleryServer
 from photobooth_coach.event_profile import resolve_event_policy
 from photobooth_coach.flow import PhotoBoothCoachFlow
 from photobooth_coach.poses import load_pose_catalog_or_none
@@ -235,6 +239,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Force cloud speech-to-text off for this run (overrides event profile)",
     )
+    parser.add_argument(
+        "--gallery-host",
+        default="127.0.0.1",
+        help="Bind address for the session gallery HTTP server",
+    )
+    parser.add_argument(
+        "--gallery-port",
+        type=int,
+        default=8877,
+        help="Port for the session gallery HTTP server",
+    )
+    parser.add_argument(
+        "--gallery-base-url",
+        default=None,
+        help="Public base URL for gallery links (defaults to http://<gallery-host>:<gallery-port>)",
+    )
     args = parser.parse_args(argv)
 
     event_policy = resolve_event_policy(
@@ -264,7 +284,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("photobooth_coach").setLevel(log_level)
 
-    adapters = create_adapters(args.hardware)
+    display_command_queue: Queue[str] = Queue()
+
+    def _on_display_command(command: str) -> None:
+        display_command_queue.put(command)
+
+    adapters = create_adapters(args.hardware, on_display_command=_on_display_command)
     wake_word = adapters.wake_word
     wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
     style_config = StyleConfig(
@@ -282,6 +307,21 @@ def main(argv: list[str] | None = None) -> int:
         TemplateComposer(template_catalog) if template_catalog is not None else None
     )
 
+    gallery_base_url = args.gallery_base_url or f"http://{args.gallery_host}:{args.gallery_port}"
+    booth_display = PhotoboothDisplay(
+        adapters.display,
+        gallery_base_url=gallery_base_url,
+    )
+
+    gallery_server = GalleryServer(
+        host=args.gallery_host,
+        port=args.gallery_port,
+        base_url=gallery_base_url,
+        gallery_root=DEFAULT_GALLERY_ROOT,
+        on_command=_on_display_command,
+    )
+    gallery_server.start()
+
     analyzer = MockPoseAnalyzer()
     catalog = load_pose_catalog_or_none(args.poses_dir)
     ctx = build_app_context(
@@ -293,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             stt_config,
             local=adapters.local_speech_input,
         ),
-        display=adapters.display,
+        display=booth_display,
     )
     runner = SingleAppRunner(args.lock_file)
 
@@ -308,6 +348,9 @@ def main(argv: list[str] | None = None) -> int:
         "template_composer": template_composer,
         "event_policy": event_policy,
         "preview_ui_sink": _preview_ui_sink,
+        "gallery_base_url": gallery_base_url,
+        "gallery_root": DEFAULT_GALLERY_ROOT,
+        "display_command_queue": display_command_queue,
     }
 
     if args.scripted_wake:
@@ -336,7 +379,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
 
-    runner.run(ctx, lifecycle)
+    try:
+        runner.run(ctx, lifecycle)
+    finally:
+        gallery_server.stop()
     return 0
 
 

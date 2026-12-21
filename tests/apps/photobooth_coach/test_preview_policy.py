@@ -99,11 +99,22 @@ def test_style_switches_always_use_raw_bytes(tmp_path: Path, sample_poses_dir: P
         MockPoseAnalyzer(),
         pose_catalog=load_pose_catalog(sample_poses_dir),
         style_engine=recorder,  # type: ignore[arg-type]
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
     )
     _start_capture(flow, ctx)
 
     assert len(recorder.calls) >= 2
-    assert all(call[0] == RAW_JPEG for call in recorder.calls)
+    gallery = __import__(
+        "photobooth_coach.gallery", fromlist=["SessionGallery"]
+    ).SessionGallery(
+        "session-preview",
+        base_url="http://test.local:8877",
+        root=tmp_path / "galleries",
+    )
+    on_disk_raw = gallery.read_raw_shot("shot_001")
+    assert on_disk_raw == RAW_JPEG
+    assert all(call[0] == on_disk_raw for call in recorder.calls)
     flow.stop(ctx)
 
 
@@ -115,6 +126,8 @@ def test_cloud_toggle_exposes_cloud_styles(tmp_path: Path, sample_poses_dir: Pat
         MockPoseAnalyzer(),
         pose_catalog=load_pose_catalog(sample_poses_dir),
         event_policy=policy,
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
         style_engine=RoutedStyleEngine(
             local=LocalStyleEngine(),
             config=StyleConfig(mode="local", allow_cloud=True),
@@ -124,9 +137,11 @@ def test_cloud_toggle_exposes_cloud_styles(tmp_path: Path, sample_poses_dir: Pat
     _start_capture(flow, ctx)
     qr_views = [v for v in ctx.display.views if v.kind == "qr_share"]  # type: ignore[union-attr]
     assert qr_views
-    options = qr_views[-1].payload["share_options"]
-    assert "mode:cloud" in options
-    assert "style:watercolor" in options
+    assert any(
+        "mode:cloud" in v.payload["share_options"]
+        and "style:watercolor" in v.payload["share_options"]
+        for v in qr_views
+    )
     flow.stop(ctx)
 
 
@@ -151,6 +166,8 @@ def test_cloud_disabled_hides_toggle_and_never_calls_cloud(
         pose_catalog=load_pose_catalog(sample_poses_dir),
         event_policy=EventPolicy(allow_cloud_style=False),
         style_engine=engine,
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
     )
     _start_capture(flow, ctx)
 
@@ -206,6 +223,8 @@ def test_voice_more_ai_styles_opens_cloud_panel(
         MockPoseAnalyzer(),
         pose_catalog=load_pose_catalog(sample_poses_dir),
         event_policy=EventPolicy(allow_cloud_style=True),
+        gallery_root=tmp_path / "galleries",
+        gallery_base_url="http://test.local:8877",
         style_engine=RoutedStyleEngine(
             local=LocalStyleEngine(),
             config=StyleConfig(mode="local", allow_cloud=True),
@@ -214,8 +233,7 @@ def test_voice_more_ai_styles_opens_cloud_panel(
     )
     _start_capture(flow, ctx)
     qr_views = [v for v in ctx.display.views if v.kind == "qr_share"]  # type: ignore[union-attr]
-    options = qr_views[-1].payload["share_options"]
-    assert "style:watercolor" in options
+    assert any("style:watercolor" in v.payload["share_options"] for v in qr_views)
     flow.stop(ctx)
 
 

@@ -47,7 +47,47 @@ class StyleVoiceIntent:
     kind: Literal["style"] = "style"
 
 
-PreviewVoiceIntent = CloudModeVoiceIntent | LocalModeVoiceIntent | StyleVoiceIntent
+@dataclass(frozen=True)
+class EditBrighterVoiceIntent:
+    kind: Literal["edit_brighter"] = "edit_brighter"
+
+
+@dataclass(frozen=True)
+class EditWarmerVoiceIntent:
+    kind: Literal["edit_warmer"] = "edit_warmer"
+
+
+@dataclass(frozen=True)
+class EditRotateVoiceIntent:
+    kind: Literal["edit_rotate"] = "edit_rotate"
+
+
+@dataclass(frozen=True)
+class EditFlipVoiceIntent:
+    kind: Literal["edit_flip"] = "edit_flip"
+
+
+@dataclass(frozen=True)
+class EditZoomInVoiceIntent:
+    kind: Literal["edit_zoom_in"] = "edit_zoom_in"
+
+
+@dataclass(frozen=True)
+class EditResetVoiceIntent:
+    kind: Literal["edit_reset"] = "edit_reset"
+
+
+PreviewVoiceIntent = (
+    CloudModeVoiceIntent
+    | LocalModeVoiceIntent
+    | StyleVoiceIntent
+    | EditBrighterVoiceIntent
+    | EditWarmerVoiceIntent
+    | EditRotateVoiceIntent
+    | EditFlipVoiceIntent
+    | EditZoomInVoiceIntent
+    | EditResetVoiceIntent
+)
 
 
 def parse_preview_voice_intent(text: str | None) -> PreviewVoiceIntent | None:
@@ -69,6 +109,19 @@ def parse_preview_voice_intent(text: str | None) -> PreviewVoiceIntent | None:
         for alias in aliases:
             if normalized == alias or alias in normalized:
                 return StyleVoiceIntent(style=style_id)
+
+    if "reset edits" in normalized or normalized == "reset edit":
+        return EditResetVoiceIntent()
+    if "brighter" in normalized or "brighten" in normalized:
+        return EditBrighterVoiceIntent()
+    if "warmer" in normalized or "more warmth" in normalized:
+        return EditWarmerVoiceIntent()
+    if "rotate" in normalized:
+        return EditRotateVoiceIntent()
+    if "flip" in normalized:
+        return EditFlipVoiceIntent()
+    if "zoom in" in normalized or normalized == "zoom":
+        return EditZoomInVoiceIntent()
 
     return None
 

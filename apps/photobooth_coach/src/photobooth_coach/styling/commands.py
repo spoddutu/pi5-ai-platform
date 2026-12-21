@@ -26,7 +26,42 @@ class TemplateCommand:
     template_id: str
 
 
-BoothCommand = StyleCommand | ModeCommand | TemplateCommand
+@dataclass(frozen=True)
+class EditAdjustCommand:
+    setting: str
+    value: float
+
+
+@dataclass(frozen=True)
+class EditActionCommand:
+    action: str
+
+
+@dataclass(frozen=True)
+class SaveVariantCommand:
+    kind: str = "save_variant"
+
+
+@dataclass(frozen=True)
+class MorePhotosCommand:
+    kind: str = "more_photos"
+
+
+@dataclass(frozen=True)
+class DoneCommand:
+    kind: str = "done"
+
+
+BoothCommand = (
+    StyleCommand
+    | ModeCommand
+    | TemplateCommand
+    | EditAdjustCommand
+    | EditActionCommand
+    | SaveVariantCommand
+    | MorePhotosCommand
+    | DoneCommand
+)
 
 
 def parse_booth_command(text: str | None) -> BoothCommand | None:
@@ -66,5 +101,30 @@ def parse_booth_command(text: str | None) -> BoothCommand | None:
         elif "--local" in parts:
             mode_override = "local"
         return StyleCommand(style=style_name, mode_override=mode_override)
+
+    if normalized in ("more_photos", "more photos"):
+        return MorePhotosCommand()
+    if normalized == "done":
+        return DoneCommand()
+    if normalized == "save_variant":
+        return SaveVariantCommand()
+
+    if normalized.startswith("edit:"):
+        parts = normalized.split(":")
+        if len(parts) == 2 and parts[1] == "auto":
+            return EditActionCommand(action="auto")
+        if len(parts) == 2 and parts[1] == "reset":
+            return EditActionCommand(action="reset")
+        if len(parts) == 3 and parts[1] == "rotate" and parts[2] == "90":
+            return EditActionCommand(action="rotate_90")
+        if len(parts) == 3 and parts[1] == "flip" and parts[2] == "h":
+            return EditActionCommand(action="flip_h")
+        if len(parts) == 3:
+            setting = parts[1]
+            if setting in ("brightness", "contrast", "saturation", "warmth", "zoom"):
+                try:
+                    return EditAdjustCommand(setting=setting, value=float(parts[2]))
+                except ValueError:
+                    return None
 
     return None

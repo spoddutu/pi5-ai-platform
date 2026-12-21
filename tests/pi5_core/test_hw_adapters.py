@@ -97,4 +97,6 @@ def test_cli_parses_hardware_mock_and_pi5() -> None:
             create_mock.return_value = fake
             pi5_exit = cli.main(["--hardware", "pi5", "--scripted-wake"])
             assert pi5_exit == 0
-            create_mock.assert_called_once_with("pi5")
+            create_mock.assert_called_once()
+            assert create_mock.call_args.args[0] == "pi5"
+            assert "on_display_command" in create_mock.call_args.kwargs
