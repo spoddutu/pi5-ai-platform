@@ -42,9 +42,9 @@ def _agent_debug_log(
         if root.parent == root:
             return
         root = root.parent
-    log_path = root / ".cursor" / "debug-2568c5.log"
+    log_path = root / ".cursor" / "debug-89c2cd.log"
     payload = {
-        "sessionId": "2568c5",
+        "sessionId": "89c2cd",
         "timestamp": int(time.time() * 1000),
         "location": location,
         "message": message,
@@ -217,16 +217,48 @@ class OpenWakeWordEngine:
                 device_info.get("default_samplerate"),
                 self._model_name,
             )
+            default_sr = float(device_info.get("default_samplerate") or 0)
+            max_in_ch = int(device_info.get("max_input_channels") or 0)
+            check_16k: str | None = None
+            check_default_sr: str | None = None
+            try:
+                sd.check_input_settings(
+                    device=mic_index,
+                    samplerate=sample_rate,
+                    channels=1,
+                    dtype="int16",
+                )
+                check_16k = "ok"
+            except Exception as check_exc:
+                check_16k = f"{type(check_exc).__name__}: {check_exc}"
+            if default_sr and int(default_sr) != sample_rate:
+                try:
+                    sd.check_input_settings(
+                        device=mic_index,
+                        samplerate=int(default_sr),
+                        channels=1,
+                        dtype="int16",
+                    )
+                    check_default_sr = "ok"
+                except Exception as check_exc:
+                    check_default_sr = f"{type(check_exc).__name__}: {check_exc}"
             _agent_debug_log(
                 "wake_word.py:_listen_loop",
                 "mic_stream_config",
                 {
                     "mic_index": mic_index,
+                    "stream_device_arg": self._device_index,
                     "mic_name": str(device_info.get("name")),
+                    "sample_rate": sample_rate,
+                    "default_samplerate": default_sr,
+                    "max_input_channels": max_in_ch,
+                    "frame_size": frame_size,
+                    "check_16k_mono": check_16k,
+                    "check_default_sr_mono": check_default_sr,
                     "min_confidence": min_conf,
                     "model_name": self._model_name,
                 },
-                hypothesis_id="H10",
+                hypothesis_id="H1",
             )
 
             diag_counter = 0
@@ -310,12 +342,23 @@ class OpenWakeWordEngine:
                         )
                     )
 
+            _agent_debug_log(
+                "wake_word.py:_listen_loop",
+                "opening_input_stream",
+                {
+                    "samplerate": sample_rate,
+                    "device": mic_index,
+                    "channels": 1,
+                    "blocksize": frame_size,
+                },
+                hypothesis_id="H5",
+            )
             stream = sd.InputStream(
                 samplerate=sample_rate,
                 channels=1,
                 dtype="int16",
                 blocksize=frame_size,
-                device=self._device_index,
+                device=mic_index,
                 callback=audio_callback,
             )
             with stream:
