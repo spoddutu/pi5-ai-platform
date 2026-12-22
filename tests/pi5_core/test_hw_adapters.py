@@ -55,6 +55,12 @@ def test_missing_picamera2_raises_actionable_error() -> None:
     assert "pi5" in message.lower() or "apt" in message.lower()
 
 
+def test_openwakeword_inference_framework_without_tflite() -> None:
+    from pi5_core.hw import wake_word as wake_word_mod
+
+    assert wake_word_mod._openwakeword_inference_framework() == "onnx"
+
+
 def test_missing_openwakeword_raises_on_start() -> None:
     engine = OpenWakeWordEngine()
     with pytest.raises(HwDependencyError) as exc_info:

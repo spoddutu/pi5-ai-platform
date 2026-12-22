@@ -1,17 +1,83 @@
 from __future__ import annotations
 
+import importlib.util
+import json
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from pi5_core.audio.wake_word import WakeCallback, WakeWordConfig
 from pi5_core.events import WakeEvent
-from pi5_core.hw._deps import require_module
+from pi5_core.hw._deps import HwDependencyError, require_module
 
 _INSTALL_HINT = (
-    "Install Pi audio extras: pip install -e \".[pi5]\" "
-    "(openwakeword, sounddevice, numpy)."
+    "From the repo root run: ./scripts/install_pi5_extras.sh "
+    '(or: pip install -e ".[pi5,dev]" && pip install "openwakeword>=0.6.0" --no-deps). '
+    "Python 3.12+ on Pi requires the --no-deps step because tflite-runtime has no wheels."
 )
+
+
+def _openwakeword_inference_framework() -> str:
+    if importlib.util.find_spec("tflite_runtime") is not None:
+        return "tflite"
+    return "onnx"
+
+
+def _agent_debug_log(
+    location: str,
+    message: str,
+    data: dict[str, object],
+    *,
+    hypothesis_id: str,
+) -> None:
+    # #region agent log
+    root = Path(__file__).resolve()
+    for _ in range(12):
+        if (root / "pyproject.toml").is_file():
+            break
+        if root.parent == root:
+            return
+        root = root.parent
+    log_path = root / ".cursor" / "debug-2568c5.log"
+    payload = {
+        "sessionId": "2568c5",
+        "timestamp": int(time.time() * 1000),
+        "location": location,
+        "message": message,
+        "data": data,
+        "hypothesisId": hypothesis_id,
+        "runId": "pre-fix",
+    }
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload) + "\n")
+    except OSError:
+        pass
+    # #endregion
+
+
+def _ensure_openwakeword_models(model_name: str, *, inference_framework: str) -> None:
+    """Download openWakeWord weights when the pip package ships without bundled files."""
+    import openwakeword
+    from openwakeword.utils import download_models
+
+    candidate_paths = [
+        path
+        for path in openwakeword.get_pretrained_model_paths(inference_framework)
+        if model_name.replace(" ", "_") in path
+    ]
+    if candidate_paths and all(Path(path).is_file() for path in candidate_paths):
+        return
+
+    _agent_debug_log(
+        "wake_word.py:_ensure_openwakeword_models",
+        "downloading_models",
+        {"model_name": model_name, "inference_framework": inference_framework},
+        hypothesis_id="H7",
+    )
+    download_models(model_names=[model_name])
 
 
 class OpenWakeWordEngine:
@@ -35,9 +101,36 @@ class OpenWakeWordEngine:
         self._last_wake_monotonic = 0.0
 
     def start(self, config: WakeWordConfig, on_wake: WakeCallback) -> None:
-        require_module("openwakeword", install_hint=_INSTALL_HINT)
-        require_module("sounddevice", install_hint=_INSTALL_HINT)
-        require_module("numpy", install_hint=_INSTALL_HINT)
+        _agent_debug_log(
+            "wake_word.py:start",
+            "before_require_modules",
+            {"phrases": list(config.phrases), "model_name": self._model_name},
+            hypothesis_id="H1",
+        )
+        framework = _openwakeword_inference_framework()
+        try:
+            require_module("openwakeword", install_hint=_INSTALL_HINT)
+            require_module("sounddevice", install_hint=_INSTALL_HINT)
+            require_module("numpy", install_hint=_INSTALL_HINT)
+            if framework == "onnx":
+                require_module("onnxruntime", install_hint=_INSTALL_HINT)
+        except Exception as exc:
+            _agent_debug_log(
+                "wake_word.py:start",
+                "require_modules_failed",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+                hypothesis_id="H1",
+            )
+            raise
+        _agent_debug_log(
+            "wake_word.py:start",
+            "deps_ok_starting_worker",
+            {
+                "model_name": self._model_name,
+                "inference_framework": framework,
+            },
+            hypothesis_id="H6",
+        )
         with self._lock:
             if self._running:
                 return
@@ -87,7 +180,18 @@ class OpenWakeWordEngine:
                 f"Update openwakeword or reinstall with pip install -e \".[pi5]\"."
             )
 
-        model: Any = Model(wakeword_models=[self._model_name])
+        framework = _openwakeword_inference_framework()
+        _ensure_openwakeword_models(self._model_name, inference_framework=framework)
+        _agent_debug_log(
+            "wake_word.py:_listen_loop",
+            "loading_oww_model",
+            {"model_name": self._model_name, "inference_framework": framework},
+            hypothesis_id="H6",
+        )
+        model: Any = Model(
+            wakeword_models=[self._model_name],
+            inference_framework=framework,
+        )
         sample_rate = 16000
         frame_size = 1280
 

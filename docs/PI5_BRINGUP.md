@@ -24,9 +24,24 @@ source .venv/bin/activate
 
 ## Python extras
 
+On Raspberry Pi OS (Python 3.13 / Trixie), `openwakeword` cannot be installed with a plain
+`pip install openwakeword` because it pulls `tflite-runtime`, which has no wheels for Python 3.12+ on ARM.
+Use the install script (ONNX inference):
+
+```bash
+chmod +x scripts/install_pi5_extras.sh
+./scripts/install_pi5_extras.sh
+```
+
+Manual equivalent:
+
 ```bash
 pip install -e ".[pi5,dev]"
+pip install 'openwakeword>=0.6.0' --no-deps
+python -c "from openwakeword.utils import download_models; download_models(model_names=['hey_jarvis'])"
 ```
+
+The install script downloads `hey_jarvis` ONNX/TFLite weights from GitHub releases (network required once).
 
 Optional: download a Piper voice model (example):
 
@@ -71,6 +86,8 @@ mkdir -p ~/.local/share/piper
 
 ## Troubleshooting
 
+- **`No matching distribution found for tflite-runtime`**: do not run `pip install -e ".[pi5]"` alone on Python 3.12+; use `./scripts/install_pi5_extras.sh` so `openwakeword` is installed with `--no-deps` and ONNX is used at runtime.
+- **`hey_jarvis_v0.1.onnx` / `NO_SUCHFILE`**: run `download_models` (included in `./scripts/install_pi5_extras.sh`) while the Pi has internet; weights are not shipped inside the `openwakeword` wheel.
 - **`HwDependencyError` for `picamera2`**: enable `--system-site-packages` or install `python3-picamera2` via apt.
 - **No audio playback**: verify `aplay -l` lists your USB or HDMI device.
 - **Wake word never fires**: confirm microphone permissions and adjust `--wake-phrase` to match the openWakeWord model label mapping.

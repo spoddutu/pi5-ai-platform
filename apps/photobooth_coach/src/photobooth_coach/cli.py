@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import time
 import uuid
 from pathlib import Path
 from queue import Queue
@@ -46,6 +48,62 @@ DEFAULT_LOCK = Path.home() / ".pi5-ai-platform" / "photobooth_coach.lock"
 DEFAULT_SESSION_DIR = Path.home() / ".pi5-ai-platform" / "sessions"
 DEFAULT_POSES_DIR = Path.home() / ".pi5-ai-platform" / "poses"
 DEFAULT_TEMPLATES_DIR = Path.home() / ".pi5-ai-platform" / "assets" / "templates"
+
+_PI5_WAKE_INSTALL_HINT = (
+    "From the repo root run: ./scripts/install_pi5_extras.sh "
+    '(or: pip install -e ".[pi5,dev]" && pip install "openwakeword>=0.6.0" --no-deps).'
+)
+
+
+def _agent_debug_log(
+    location: str,
+    message: str,
+    data: dict[str, object],
+    *,
+    hypothesis_id: str,
+    run_id: str = "pre-fix",
+) -> None:
+    # #region agent log
+    root = Path(__file__).resolve()
+    for _ in range(10):
+        if (root / "pyproject.toml").is_file():
+            break
+        if root.parent == root:
+            return
+        root = root.parent
+    log_path = root / ".cursor" / "debug-2568c5.log"
+    payload = {
+        "sessionId": "2568c5",
+        "timestamp": int(time.time() * 1000),
+        "location": location,
+        "message": message,
+        "data": data,
+        "hypothesisId": hypothesis_id,
+        "runId": run_id,
+    }
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload) + "\n")
+    except OSError:
+        pass
+    # #endregion
+
+
+def _preflight_pi5_wake_deps() -> str | None:
+    import importlib.util
+
+    from pi5_core.hw._deps import HwDependencyError, require_module
+
+    try:
+        require_module("openwakeword", install_hint=_PI5_WAKE_INSTALL_HINT)
+        require_module("sounddevice", install_hint=_PI5_WAKE_INSTALL_HINT)
+        require_module("numpy", install_hint=_PI5_WAKE_INSTALL_HINT)
+        if importlib.util.find_spec("tflite_runtime") is None:
+            require_module("onnxruntime", install_hint=_PI5_WAKE_INSTALL_HINT)
+    except HwDependencyError as exc:
+        return str(exc)
+    return None
 
 
 def _venue_probe_for_cli(config: SttConfig) -> float:
@@ -424,6 +482,37 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle = ScriptedFlow(analyzer, **flow_kwargs)
     else:
         lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
+
+    _agent_debug_log(
+        "cli.py:main",
+        "startup_config",
+        {
+            "hardware": args.hardware,
+            "interactive": args.interactive,
+            "scripted_wake": args.scripted_wake,
+            "wake_phrase": args.wake_phrase,
+            "pose_catalog_loaded": catalog is not None,
+            "wake_engine": type(wake_word).__name__,
+        },
+        hypothesis_id="H2",
+    )
+
+    if (
+        args.hardware == "pi5"
+        and not args.interactive
+        and type(wake_word).__name__ == "OpenWakeWordEngine"
+    ):
+        dep_error = _preflight_pi5_wake_deps()
+        _agent_debug_log(
+            "cli.py:main",
+            "pi5_wake_preflight",
+            {"ok": dep_error is None, "error": dep_error or ""},
+            hypothesis_id="H1",
+        )
+        if dep_error is not None:
+            logging.error("%s", dep_error)
+            gallery_server.stop()
+            return 1
 
     try:
         runner.run(ctx, lifecycle)
