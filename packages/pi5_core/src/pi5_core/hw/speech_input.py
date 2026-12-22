@@ -40,7 +40,9 @@ class WhisperLocalSpeechInput:
             if self._closed:
                 raise RuntimeError("WhisperLocalSpeechInput is closed")
 
-        sd = require_module("sounddevice", install_hint=_INSTALL_HINT)
+        from pi5_core.hw._deps import require_sounddevice
+
+        sd = require_sounddevice(install_hint=_INSTALL_HINT)
         numpy = require_module("numpy", install_hint=_INSTALL_HINT)
         whisper = require_module("whisper", install_hint=_INSTALL_HINT)
 

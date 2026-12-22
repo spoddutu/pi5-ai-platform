@@ -9,6 +9,9 @@ description = "Shared Raspberry Pi 5 AI core and single-app runtime platform"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+photobooth-coach = "photobooth_coach.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4",
@@ -37,7 +40,7 @@ pi5 = [
 ]
 
 [tool.setuptools.packages.find]
-where = ["packages/pi5_core/src"]
+where = ["packages/pi5_core/src", "apps/photobooth_coach/src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "packages", "apps"]

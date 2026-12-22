@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -9,7 +10,9 @@ from typing import Any
 
 from pi5_core.audio.wake_word import WakeCallback, WakeWordConfig
 from pi5_core.events import WakeEvent
-from pi5_core.hw._deps import HwDependencyError, require_module
+from pi5_core.hw._deps import HwDependencyError, require_module, require_sounddevice
+
+logger = logging.getLogger(__name__)
 
 _INSTALL_HINT = (
     "From the repo root run: ./scripts/install_pi5_extras.sh "
@@ -110,7 +113,7 @@ class OpenWakeWordEngine:
         framework = _openwakeword_inference_framework()
         try:
             require_module("openwakeword", install_hint=_INSTALL_HINT)
-            require_module("sounddevice", install_hint=_INSTALL_HINT)
+            require_sounddevice(install_hint=_INSTALL_HINT)
             require_module("numpy", install_hint=_INSTALL_HINT)
             if framework == "onnx":
                 require_module("onnxruntime", install_hint=_INSTALL_HINT)
@@ -169,78 +172,166 @@ class OpenWakeWordEngine:
     def _listen_loop(self) -> None:
         import importlib
 
-        oww_mod = importlib.import_module("openwakeword")
-        sd = importlib.import_module("sounddevice")
-        numpy = importlib.import_module("numpy")
+        try:
+            oww_mod = importlib.import_module("openwakeword")
+            sd = importlib.import_module("sounddevice")
+            numpy = importlib.import_module("numpy")
 
-        Model = getattr(oww_mod, "Model", None)
-        if Model is None:
-            raise HwDependencyError(
-                "openwakeword.Model was not found. "
-                f"Update openwakeword or reinstall with pip install -e \".[pi5]\"."
-            )
-
-        framework = _openwakeword_inference_framework()
-        _ensure_openwakeword_models(self._model_name, inference_framework=framework)
-        _agent_debug_log(
-            "wake_word.py:_listen_loop",
-            "loading_oww_model",
-            {"model_name": self._model_name, "inference_framework": framework},
-            hypothesis_id="H6",
-        )
-        model: Any = Model(
-            wakeword_models=[self._model_name],
-            inference_framework=framework,
-        )
-        sample_rate = 16000
-        frame_size = 1280
-
-        def audio_callback(indata, _frames, _time_info, status) -> None:  # type: ignore[no-untyped-def]
-            if status:
-                return
-            with self._lock:
-                if not self._running or self._paused:
-                    return
-                cfg = self._config
-                cb = self._callback
-            if cfg is None or cb is None:
-                return
-            pcm = numpy.asarray(indata[:, 0], dtype=numpy.int16)
-            predictions = model.predict(pcm)
-            if not predictions:
-                return
-            for label, score in predictions.items():
-                if score < cfg.min_confidence:
-                    continue
-                phrase = self._phrase_for_label(label, cfg)
-                if phrase is None:
-                    continue
-                now = time.monotonic()
-                if now - self._last_wake_monotonic < cfg.cooldown_seconds:
-                    continue
-                self._last_wake_monotonic = now
-                cb(
-                    WakeEvent(
-                        phrase=phrase,
-                        confidence=float(score),
-                        session_id=None,
-                        metadata={"model": self._model_name, "label": label},
-                    )
+            Model = getattr(oww_mod, "Model", None)
+            if Model is None:
+                raise HwDependencyError(
+                    "openwakeword.Model was not found. "
+                    f"Update openwakeword or reinstall with pip install -e \".[pi5]\"."
                 )
 
-        stream = sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=frame_size,
-            device=self._device_index,
-            callback=audio_callback,
-        )
-        with stream:
-            while not self._stop_event.wait(0.05):
+            framework = _openwakeword_inference_framework()
+            _ensure_openwakeword_models(self._model_name, inference_framework=framework)
+            _agent_debug_log(
+                "wake_word.py:_listen_loop",
+                "loading_oww_model",
+                {"model_name": self._model_name, "inference_framework": framework},
+                hypothesis_id="H6",
+            )
+            model: Any = Model(
+                wakeword_models=[self._model_name],
+                inference_framework=framework,
+            )
+            sample_rate = 16000
+            frame_size = 1280
+
+            mic_index = self._device_index
+            if mic_index is None:
+                mic_index = sd.default.device[0]
+            device_info = sd.query_devices(mic_index, "input")
+            with self._lock:
+                cfg_snapshot = self._config
+            min_conf = cfg_snapshot.min_confidence if cfg_snapshot else None
+            logger.info(
+                "Listening for wake word (openWakeWord model=%r, min_confidence=%s, "
+                "mic_index=%s, mic_name=%r, host_sample_rate=%s). "
+                "Say the phrase for model %r (e.g. 'hey jarvis'), not necessarily --wake-phrase.",
+                self._model_name,
+                min_conf,
+                mic_index,
+                device_info.get("name"),
+                device_info.get("default_samplerate"),
+                self._model_name,
+            )
+            _agent_debug_log(
+                "wake_word.py:_listen_loop",
+                "mic_stream_config",
+                {
+                    "mic_index": mic_index,
+                    "mic_name": str(device_info.get("name")),
+                    "min_confidence": min_conf,
+                    "model_name": self._model_name,
+                },
+                hypothesis_id="H10",
+            )
+
+            diag_counter = 0
+
+            def audio_callback(indata, _frames, _time_info, status) -> None:  # type: ignore[no-untyped-def]
+                nonlocal diag_counter
+                if status:
+                    logger.warning("Wake mic stream status: %s", status)
+                    _agent_debug_log(
+                        "wake_word.py:audio_callback",
+                        "stream_status",
+                        {"status": str(status)},
+                        hypothesis_id="H10",
+                    )
+                    return
                 with self._lock:
-                    if not self._running:
-                        break
+                    if not self._running or self._paused:
+                        return
+                    cfg = self._config
+                    cb = self._callback
+                if cfg is None or cb is None:
+                    return
+                pcm = numpy.asarray(indata[:, 0], dtype=numpy.int16)
+                predictions = model.predict(pcm)
+                diag_counter += 1
+                if diag_counter % 40 == 0 and predictions:
+                    rms = float(numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2)))
+                    top_label = max(predictions, key=predictions.get)
+                    top_score = float(predictions[top_label])
+                    logger.debug(
+                        "Wake mic level rms=%.1f top_score=%.3f model=%r",
+                        rms,
+                        top_score,
+                        top_label,
+                    )
+                    _agent_debug_log(
+                        "wake_word.py:audio_callback",
+                        "periodic_scores",
+                        {
+                            "rms": rms,
+                            "top_label": top_label,
+                            "top_score": top_score,
+                            "min_confidence": cfg.min_confidence,
+                        },
+                        hypothesis_id="H11",
+                    )
+                if not predictions:
+                    return
+                for label, score in predictions.items():
+                    if score < cfg.min_confidence:
+                        continue
+                    phrase = self._phrase_for_label(label, cfg)
+                    if phrase is None:
+                        continue
+                    now = time.monotonic()
+                    if now - self._last_wake_monotonic < cfg.cooldown_seconds:
+                        continue
+                    self._last_wake_monotonic = now
+                    logger.info(
+                        "Wake detected (label=%r score=%.3f session_phrase=%r)",
+                        label,
+                        float(score),
+                        phrase,
+                    )
+                    _agent_debug_log(
+                        "wake_word.py:audio_callback",
+                        "wake_fired",
+                        {
+                            "label": label,
+                            "score": float(score),
+                            "phrase": phrase,
+                        },
+                        hypothesis_id="H12",
+                    )
+                    cb(
+                        WakeEvent(
+                            phrase=phrase,
+                            confidence=float(score),
+                            session_id=None,
+                            metadata={"model": self._model_name, "label": label},
+                        )
+                    )
+
+            stream = sd.InputStream(
+                samplerate=sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=frame_size,
+                device=self._device_index,
+                callback=audio_callback,
+            )
+            with stream:
+                while not self._stop_event.wait(0.05):
+                    with self._lock:
+                        if not self._running:
+                            break
+        except Exception as exc:
+            _agent_debug_log(
+                "wake_word.py:_listen_loop",
+                "listener_crashed",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+                hypothesis_id="H13",
+            )
+            logger.exception("openWakeWord listener thread failed")
+            raise
 
     @staticmethod
     def _phrase_for_label(label: str, config: WakeWordConfig) -> str | None:

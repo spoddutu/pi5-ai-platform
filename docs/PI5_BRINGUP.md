@@ -11,6 +11,7 @@ sudo apt install -y \
   python3-libcamera \
   alsa-utils \
   libatlas-base-dev \
+  libportaudio2 \
   portaudio19-dev
 ```
 
@@ -62,6 +63,10 @@ mkdir -p ~/.local/share/piper
 
    ```bash
    photobooth-coach --hardware mock --scripted-wake -v
+
+   After `pip install -e ".[pi5,dev]"`, use the `photobooth-coach` command (or `python -m photobooth_coach`)
+   from any directory with the venv active. Without an editable install, set
+   `PYTHONPATH=apps/photobooth_coach/src:packages/pi5_core/src` from the repo root.
    ```
 
 3. **Pi hardware adapters (on device)**
@@ -71,7 +76,9 @@ mkdir -p ~/.local/share/piper
    ```
 
    - Open the local display at `http://127.0.0.1:8765/` when the flow updates the screen.
-   - Speak the configured wake phrase (default `--wake-phrase "hey coach"`).
+   - Speak the **openWakeWord model phrase** (default model `hey_jarvis` → say **"hey jarvis"**). `--wake-phrase` only labels the session; it does not change what the detector listens for.
+   - List mics: `photobooth-coach --list-mic-devices`. If the default input is wrong, pass `--mic-device <index>`.
+   - Tune sensitivity: `--wake-min-confidence 0.4` (default `0.5`; older builds used `0.75`, which is often too strict).
    - Use on-screen **[More Photos]** / **[Done]** during the QR share step (touch commands are emitted via the display callback).
 
 4. **Camera-only check (Python REPL on Pi)**
@@ -89,5 +96,6 @@ mkdir -p ~/.local/share/piper
 - **`No matching distribution found for tflite-runtime`**: do not run `pip install -e ".[pi5]"` alone on Python 3.12+; use `./scripts/install_pi5_extras.sh` so `openwakeword` is installed with `--no-deps` and ONNX is used at runtime.
 - **`hey_jarvis_v0.1.onnx` / `NO_SUCHFILE`**: run `download_models` (included in `./scripts/install_pi5_extras.sh`) while the Pi has internet; weights are not shipped inside the `openwakeword` wheel.
 - **`HwDependencyError` for `picamera2`**: enable `--system-site-packages` or install `python3-picamera2` via apt.
+- **`PortAudio library not found` / sounddevice `OSError`**: install runtime + headers: `sudo apt install -y libportaudio2 portaudio19-dev`, then retry photobooth.
 - **No audio playback**: verify `aplay -l` lists your USB or HDMI device.
 - **Wake word never fires**: confirm microphone permissions and adjust `--wake-phrase` to match the openWakeWord model label mapping.

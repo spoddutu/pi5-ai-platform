@@ -34,6 +34,8 @@ def create_adapters(
     *,
     scripted_speech_turns: Sequence[str | None] | None = None,
     on_display_command: Callable[[str], None] | None = None,
+    mic_device_index: int | None = None,
+    wake_model_name: str = "hey_jarvis",
 ) -> AdapterBundle:
     """Construct mock or Pi 5 hardware adapters without importing Pi-only deps at import time."""
     turns = list(scripted_speech_turns or ["yes", "ready", "done"])
@@ -59,8 +61,11 @@ def create_adapters(
 
     return AdapterBundle(
         camera=PiCameraService(),
-        wake_word=OpenWakeWordEngine(),
+        wake_word=OpenWakeWordEngine(
+            model_name=wake_model_name,
+            device_index=mic_device_index,
+        ),
         speech=PiperSpeechOutput(),
         display=LocalWebDisplayAdapter(on_touch_command=on_display_command),
-        local_speech_input=WhisperLocalSpeechInput(),
+        local_speech_input=WhisperLocalSpeechInput(device_index=mic_device_index),
     )

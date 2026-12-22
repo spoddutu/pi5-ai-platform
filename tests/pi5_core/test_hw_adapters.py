@@ -13,7 +13,7 @@ import pi5_core.hw.speech_output as hw_speech_output
 import pi5_core.hw.wake_word as hw_wake_word
 from photobooth_coach import cli
 from pi5_core.hw import create_adapters
-from pi5_core.hw._deps import HwDependencyError
+from pi5_core.hw._deps import HwDependencyError, require_sounddevice
 from pi5_core.hw.camera import PiCameraService
 from pi5_core.hw.speech_input import WhisperLocalSpeechInput
 from pi5_core.hw.speech_output import PiperSpeechOutput
@@ -53,6 +53,16 @@ def test_missing_picamera2_raises_actionable_error() -> None:
     message = str(exc_info.value)
     assert "picamera2" in message.lower()
     assert "pi5" in message.lower() or "apt" in message.lower()
+
+
+def test_sounddevice_portaudio_oserror_raises_hw_dependency_error() -> None:
+    with patch(
+        "pi5_core.hw._deps.importlib.import_module",
+        side_effect=OSError("PortAudio library not found"),
+    ):
+        with pytest.raises(HwDependencyError) as exc_info:
+            require_sounddevice(install_hint="pip install sounddevice")
+    assert "portaudio" in str(exc_info.value).lower()
 
 
 def test_openwakeword_inference_framework_without_tflite() -> None:

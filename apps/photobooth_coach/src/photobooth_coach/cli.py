@@ -51,7 +51,8 @@ DEFAULT_TEMPLATES_DIR = Path.home() / ".pi5-ai-platform" / "assets" / "templates
 
 _PI5_WAKE_INSTALL_HINT = (
     "From the repo root run: ./scripts/install_pi5_extras.sh "
-    '(or: pip install -e ".[pi5,dev]" && pip install "openwakeword>=0.6.0" --no-deps).'
+    '(or: pip install -e ".[pi5,dev]" && pip install "openwakeword>=0.6.0" --no-deps). '
+    "Also install PortAudio: sudo apt install -y libportaudio2 portaudio19-dev."
 )
 
 
@@ -93,16 +94,28 @@ def _agent_debug_log(
 def _preflight_pi5_wake_deps() -> str | None:
     import importlib.util
 
-    from pi5_core.hw._deps import HwDependencyError, require_module
+    from pi5_core.hw._deps import HwDependencyError, require_module, require_sounddevice
 
     try:
         require_module("openwakeword", install_hint=_PI5_WAKE_INSTALL_HINT)
-        require_module("sounddevice", install_hint=_PI5_WAKE_INSTALL_HINT)
+        require_sounddevice(install_hint=_PI5_WAKE_INSTALL_HINT)
         require_module("numpy", install_hint=_PI5_WAKE_INSTALL_HINT)
         if importlib.util.find_spec("tflite_runtime") is None:
             require_module("onnxruntime", install_hint=_PI5_WAKE_INSTALL_HINT)
     except HwDependencyError as exc:
+        _agent_debug_log(
+            "cli.py:_preflight_pi5_wake_deps",
+            "preflight_failed",
+            {"error": str(exc)},
+            hypothesis_id="H8",
+        )
         return str(exc)
+    _agent_debug_log(
+        "cli.py:_preflight_pi5_wake_deps",
+        "preflight_ok",
+        {},
+        hypothesis_id="H8",
+    )
     return None
 
 
@@ -223,7 +236,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--wake-phrase",
         default="hey coach",
-        help="Wake phrase registered with the mock wake-word engine",
+        help="Phrase stored on wake events (openWakeWord on Pi uses --wake-model, not this text)",
+    )
+    parser.add_argument(
+        "--wake-model",
+        default="hey_jarvis",
+        help="openWakeWord pretrained model name when --hardware pi5 (default hey_jarvis)",
+    )
+    parser.add_argument(
+        "--wake-min-confidence",
+        type=float,
+        default=0.5,
+        help="openWakeWord score threshold on Pi 5 (0-1; default 0.5)",
+    )
+    parser.add_argument(
+        "--mic-device",
+        type=int,
+        default=None,
+        help="PortAudio input device index for wake/STT on Pi 5 (--list-mic-devices to enumerate)",
+    )
+    parser.add_argument(
+        "--list-mic-devices",
+        action="store_true",
+        help="Print sounddevice input indices and exit",
     )
     parser.add_argument(
         "--scripted-wake",
@@ -351,6 +386,20 @@ def main(argv: list[str] | None = None) -> int:
         _print_venue_summary(venue_result)
         return 0
 
+    if args.list_mic_devices:
+        from pi5_core.hw._deps import HwDependencyError, require_sounddevice
+
+        try:
+            sd = require_sounddevice(install_hint=_PI5_WAKE_INSTALL_HINT)
+        except HwDependencyError as exc:
+            print(exc)
+            return 1
+        print(sd.query_devices())
+        return 0
+
+    if not 0.0 < args.wake_min_confidence <= 1.0:
+        parser.error("--wake-min-confidence must be in (0.0, 1.0]")
+
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
         level=log_level,
@@ -364,9 +413,17 @@ def main(argv: list[str] | None = None) -> int:
     def _on_display_command(command: str) -> None:
         display_command_queue.put(command)
 
-    adapters = create_adapters(args.hardware, on_display_command=_on_display_command)
+    adapters = create_adapters(
+        args.hardware,
+        on_display_command=_on_display_command,
+        mic_device_index=args.mic_device,
+        wake_model_name=args.wake_model,
+    )
     wake_word = adapters.wake_word
-    wake_config = WakeWordConfig(phrases=(args.wake_phrase,))
+    wake_config = WakeWordConfig(
+        phrases=(args.wake_phrase,),
+        min_confidence=args.wake_min_confidence,
+    )
     style_config = StyleConfig(
         mode=event_policy.style_mode,
         cloud_timeout_s=args.style_timeout_s,
