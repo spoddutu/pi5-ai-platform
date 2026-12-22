@@ -27,12 +27,52 @@ def _openwakeword_inference_framework() -> str:
     return "onnx"
 
 
+def _resolve_input_samplerate(sd: Any, device_index: int, *, preferred: int = 16000) -> int:
+    """Pick a sample rate the mic actually supports (many Pi USB devices reject 16 kHz)."""
+    candidates: list[int] = [preferred]
+    try:
+        info = sd.query_devices(device_index, "input")
+        default_sr = int(float(info.get("default_samplerate") or 0))
+        if default_sr > 0 and default_sr not in candidates:
+            candidates.append(default_sr)
+    except Exception:
+        pass
+    for rate in (48000, 44100, 32000, 22050, 8000):
+        if rate not in candidates:
+            candidates.append(rate)
+    for rate in candidates:
+        try:
+            sd.check_input_settings(
+                device=device_index,
+                samplerate=rate,
+                channels=1,
+                dtype="int16",
+            )
+            return rate
+        except Exception:
+            continue
+    raise HwDependencyError(
+        f"No supported mono int16 capture rate for input device {device_index}. "
+        f"Tried: {candidates}"
+    )
+
+
+def _resample_int16_pcm(pcm: Any, numpy: Any, *, from_rate: int, to_rate: int) -> Any:
+    if from_rate == to_rate or pcm.size == 0:
+        return pcm
+    new_len = max(1, int(round(pcm.size * to_rate / from_rate)))
+    x_old = numpy.arange(pcm.size, dtype=numpy.float64)
+    x_new = numpy.linspace(0, pcm.size - 1, new_len)
+    return numpy.interp(x_new, x_old, pcm.astype(numpy.float64)).astype(numpy.int16)
+
+
 def _agent_debug_log(
     location: str,
     message: str,
     data: dict[str, object],
     *,
     hypothesis_id: str,
+    run_id: str = "pre-fix",
 ) -> None:
     # #region agent log
     root = Path(__file__).resolve()
@@ -42,7 +82,6 @@ def _agent_debug_log(
         if root.parent == root:
             return
         root = root.parent
-    log_path = root / ".cursor" / "debug-89c2cd.log"
     payload = {
         "sessionId": "89c2cd",
         "timestamp": int(time.time() * 1000),
@@ -50,14 +89,17 @@ def _agent_debug_log(
         "message": message,
         "data": data,
         "hypothesisId": hypothesis_id,
-        "runId": "pre-fix",
+        "runId": run_id,
     }
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
-    except OSError:
-        pass
+    log_paths = (root / ".cursor" / "debug-89c2cd.log", root / "debug-89c2cd.log")
+    line = json.dumps(payload) + "\n"
+    for log_path in log_paths:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
     # #endregion
 
 
@@ -196,52 +238,35 @@ class OpenWakeWordEngine:
                 wakeword_models=[self._model_name],
                 inference_framework=framework,
             )
-            sample_rate = 16000
+            oww_sample_rate = 16000
             frame_size = 1280
 
             mic_index = self._device_index
             if mic_index is None:
                 mic_index = sd.default.device[0]
+            host_sample_rate = _resolve_input_samplerate(sd, mic_index, preferred=oww_sample_rate)
+            host_blocksize = max(
+                frame_size,
+                int(round(frame_size * host_sample_rate / oww_sample_rate)),
+            )
             device_info = sd.query_devices(mic_index, "input")
             with self._lock:
                 cfg_snapshot = self._config
             min_conf = cfg_snapshot.min_confidence if cfg_snapshot else None
             logger.info(
                 "Listening for wake word (openWakeWord model=%r, min_confidence=%s, "
-                "mic_index=%s, mic_name=%r, host_sample_rate=%s). "
+                "mic_index=%s, mic_name=%r, capture_rate=%s Hz, oww_rate=%s Hz). "
                 "Say the phrase for model %r (e.g. 'hey jarvis'), not necessarily --wake-phrase.",
                 self._model_name,
                 min_conf,
                 mic_index,
                 device_info.get("name"),
-                device_info.get("default_samplerate"),
+                host_sample_rate,
+                oww_sample_rate,
                 self._model_name,
             )
             default_sr = float(device_info.get("default_samplerate") or 0)
             max_in_ch = int(device_info.get("max_input_channels") or 0)
-            check_16k: str | None = None
-            check_default_sr: str | None = None
-            try:
-                sd.check_input_settings(
-                    device=mic_index,
-                    samplerate=sample_rate,
-                    channels=1,
-                    dtype="int16",
-                )
-                check_16k = "ok"
-            except Exception as check_exc:
-                check_16k = f"{type(check_exc).__name__}: {check_exc}"
-            if default_sr and int(default_sr) != sample_rate:
-                try:
-                    sd.check_input_settings(
-                        device=mic_index,
-                        samplerate=int(default_sr),
-                        channels=1,
-                        dtype="int16",
-                    )
-                    check_default_sr = "ok"
-                except Exception as check_exc:
-                    check_default_sr = f"{type(check_exc).__name__}: {check_exc}"
             _agent_debug_log(
                 "wake_word.py:_listen_loop",
                 "mic_stream_config",
@@ -249,12 +274,12 @@ class OpenWakeWordEngine:
                     "mic_index": mic_index,
                     "stream_device_arg": self._device_index,
                     "mic_name": str(device_info.get("name")),
-                    "sample_rate": sample_rate,
+                    "oww_sample_rate": oww_sample_rate,
+                    "host_sample_rate": host_sample_rate,
+                    "host_blocksize": host_blocksize,
                     "default_samplerate": default_sr,
                     "max_input_channels": max_in_ch,
                     "frame_size": frame_size,
-                    "check_16k_mono": check_16k,
-                    "check_default_sr_mono": check_default_sr,
                     "min_confidence": min_conf,
                     "model_name": self._model_name,
                 },
@@ -262,9 +287,10 @@ class OpenWakeWordEngine:
             )
 
             diag_counter = 0
+            pcm_buffer = numpy.array([], dtype=numpy.int16)
 
             def audio_callback(indata, _frames, _time_info, status) -> None:  # type: ignore[no-untyped-def]
-                nonlocal diag_counter
+                nonlocal diag_counter, pcm_buffer
                 if status:
                     logger.warning("Wake mic stream status: %s", status)
                     _agent_debug_log(
@@ -281,85 +307,120 @@ class OpenWakeWordEngine:
                     cb = self._callback
                 if cfg is None or cb is None:
                     return
-                pcm = numpy.asarray(indata[:, 0], dtype=numpy.int16)
-                predictions = model.predict(pcm)
-                diag_counter += 1
-                if diag_counter % 40 == 0 and predictions:
-                    rms = float(numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2)))
-                    top_label = max(predictions, key=predictions.get)
-                    top_score = float(predictions[top_label])
-                    logger.debug(
-                        "Wake mic level rms=%.1f top_score=%.3f model=%r",
-                        rms,
-                        top_score,
-                        top_label,
-                    )
-                    _agent_debug_log(
-                        "wake_word.py:audio_callback",
-                        "periodic_scores",
-                        {
-                            "rms": rms,
-                            "top_label": top_label,
-                            "top_score": top_score,
-                            "min_confidence": cfg.min_confidence,
-                        },
-                        hypothesis_id="H11",
-                    )
-                if not predictions:
+                host_pcm = numpy.asarray(indata[:, 0], dtype=numpy.int16)
+                resampled = _resample_int16_pcm(
+                    host_pcm,
+                    numpy,
+                    from_rate=host_sample_rate,
+                    to_rate=oww_sample_rate,
+                )
+                if resampled.size == 0:
                     return
-                for label, score in predictions.items():
-                    if score < cfg.min_confidence:
-                        continue
-                    phrase = self._phrase_for_label(label, cfg)
-                    if phrase is None:
-                        continue
-                    now = time.monotonic()
-                    if now - self._last_wake_monotonic < cfg.cooldown_seconds:
-                        continue
-                    self._last_wake_monotonic = now
-                    logger.info(
-                        "Wake detected (label=%r score=%.3f session_phrase=%r)",
-                        label,
-                        float(score),
-                        phrase,
-                    )
-                    _agent_debug_log(
-                        "wake_word.py:audio_callback",
-                        "wake_fired",
-                        {
-                            "label": label,
-                            "score": float(score),
-                            "phrase": phrase,
-                        },
-                        hypothesis_id="H12",
-                    )
-                    cb(
-                        WakeEvent(
-                            phrase=phrase,
-                            confidence=float(score),
-                            session_id=None,
-                            metadata={"model": self._model_name, "label": label},
+                pcm_buffer = numpy.concatenate((pcm_buffer, resampled))
+                while pcm_buffer.size >= frame_size:
+                    pcm = pcm_buffer[:frame_size]
+                    pcm_buffer = pcm_buffer[frame_size:]
+                    predictions = model.predict(pcm)
+                    diag_counter += 1
+                    if diag_counter == 1:
+                        _agent_debug_log(
+                            "wake_word.py:audio_callback",
+                            "first_frames",
+                            {
+                                "host_sample_rate": host_sample_rate,
+                                "oww_sample_rate": oww_sample_rate,
+                                "rms": float(
+                                    numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2))
+                                ),
+                            },
+                            hypothesis_id="H1",
+                            run_id="post-fix",
                         )
-                    )
+                    if diag_counter % 40 == 0 and predictions:
+                        rms = float(numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2)))
+                        top_label = max(predictions, key=predictions.get)
+                        top_score = float(predictions[top_label])
+                        logger.debug(
+                            "Wake mic level rms=%.1f top_score=%.3f model=%r",
+                            rms,
+                            top_score,
+                            top_label,
+                        )
+                        _agent_debug_log(
+                            "wake_word.py:audio_callback",
+                            "periodic_scores",
+                            {
+                                "rms": rms,
+                                "top_label": top_label,
+                                "top_score": top_score,
+                                "min_confidence": cfg.min_confidence,
+                            },
+                            hypothesis_id="H11",
+                        )
+                    if not predictions:
+                        continue
+                    for label, score in predictions.items():
+                        if score < cfg.min_confidence:
+                            continue
+                        phrase = self._phrase_for_label(label, cfg)
+                        if phrase is None:
+                            continue
+                        now = time.monotonic()
+                        if now - self._last_wake_monotonic < cfg.cooldown_seconds:
+                            continue
+                        self._last_wake_monotonic = now
+                        logger.info(
+                            "Wake detected (label=%r score=%.3f session_phrase=%r)",
+                            label,
+                            float(score),
+                            phrase,
+                        )
+                        _agent_debug_log(
+                            "wake_word.py:audio_callback",
+                            "wake_fired",
+                            {
+                                "label": label,
+                                "score": float(score),
+                                "phrase": phrase,
+                            },
+                            hypothesis_id="H12",
+                        )
+                        cb(
+                            WakeEvent(
+                                phrase=phrase,
+                                confidence=float(score),
+                                session_id=None,
+                                metadata={"model": self._model_name, "label": label},
+                            )
+                        )
 
             _agent_debug_log(
                 "wake_word.py:_listen_loop",
                 "opening_input_stream",
                 {
-                    "samplerate": sample_rate,
+                    "samplerate": host_sample_rate,
                     "device": mic_index,
                     "channels": 1,
-                    "blocksize": frame_size,
+                    "blocksize": host_blocksize,
+                    "oww_sample_rate": oww_sample_rate,
                 },
                 hypothesis_id="H5",
+                run_id="post-fix",
             )
             stream = sd.InputStream(
-                samplerate=sample_rate,
+                samplerate=host_sample_rate,
                 channels=1,
                 dtype="int16",
-                blocksize=frame_size,
+                blocksize=host_blocksize,
                 device=mic_index,
                 callback=audio_callback,
+            )
+            _agent_debug_log(
+                "wake_word.py:_listen_loop",
+                "input_stream_opened",
+                {"active": stream.active},
+                hypothesis_id="H1",
+                run_id="post-fix",
             )
             with stream:
                 while not self._stop_event.wait(0.05):
