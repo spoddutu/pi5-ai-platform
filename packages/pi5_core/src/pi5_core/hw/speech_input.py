@@ -5,6 +5,12 @@ from typing import Any
 
 from pi5_core.audio.input import SpeechListenResult, normalize_speech_intent
 from pi5_core.hw._deps import require_module
+from pi5_core.hw.audio_capture import (
+    resample_float32_pcm,
+    resolve_input_device_index,
+    resolve_input_samplerate,
+)
+from pi5_core.hw.wake_word import _agent_debug_log
 
 _INSTALL_HINT = (
     "Install local STT extras: pip install -e \".[pi5]\" "
@@ -47,16 +53,55 @@ class WhisperLocalSpeechInput:
         whisper = require_module("whisper", install_hint=_INSTALL_HINT)
 
         duration = max(0.1, float(timeout_seconds))
-        frames = int(self._sample_rate_hz * duration)
-        recording = sd.rec(
-            frames,
-            samplerate=self._sample_rate_hz,
-            channels=1,
-            dtype="float32",
-            device=self._device_index,
+        mic_index = resolve_input_device_index(sd, self._device_index)
+        host_sample_rate = resolve_input_samplerate(
+            sd, mic_index, preferred=self._sample_rate_hz
         )
-        sd.wait()
+        _agent_debug_log(
+            "speech_input.py:listen",
+            "stt_capture_start",
+            {
+                "mic_index": mic_index,
+                "host_sample_rate": host_sample_rate,
+                "whisper_sample_rate": self._sample_rate_hz,
+                "duration_s": duration,
+            },
+            hypothesis_id="H21",
+            run_id="post-fix",
+        )
+        frames = int(host_sample_rate * duration)
+        try:
+            recording = sd.rec(
+                frames,
+                samplerate=host_sample_rate,
+                channels=1,
+                dtype="float32",
+                device=mic_index,
+            )
+            sd.wait()
+        except Exception as exc:
+            _agent_debug_log(
+                "speech_input.py:listen",
+                "stt_capture_failed",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+                hypothesis_id="H21",
+                run_id="post-fix",
+            )
+            raise
         audio = numpy.squeeze(recording)
+        audio = resample_float32_pcm(
+            audio,
+            numpy,
+            from_rate=host_sample_rate,
+            to_rate=self._sample_rate_hz,
+        )
+        _agent_debug_log(
+            "speech_input.py:listen",
+            "stt_capture_ok",
+            {"samples": int(audio.size)},
+            hypothesis_id="H21",
+            run_id="post-fix",
+        )
         if audio.size == 0 or float(numpy.max(numpy.abs(audio))) < 1e-4:
             return SpeechListenResult(timed_out=True)
 

@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from pi5_core.audio import SpeechInput, WakeWordConfig
 from pi5_core.audio.coordinator import AudioCoordinator
+from pi5_core.audio.mic_access import exclusive_microphone_access
 from pi5_core.audio.input import SpeechListenResult
 from pi5_core.display.adapter import PoseGroupDisplay, XMarkView
 from pi5_core.events import CameraIssue, CapturedFrame, CoreError, WakeEvent
@@ -758,10 +759,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
         prompt: str | None = None,
     ) -> SpeechListenResult:
         speech_input = self._require_speech_input(ctx)
-        return speech_input.listen(
-            timeout_seconds=timeout_seconds or self._listen_timeout_seconds,
-            prompt=prompt,
-        )
+        with exclusive_microphone_access(ctx.wake_word):
+            return speech_input.listen(
+                timeout_seconds=timeout_seconds or self._listen_timeout_seconds,
+                prompt=prompt,
+            )
 
     def _speak(self, ctx: AppContext, text: str) -> None:
         coordinator = self._coordinator

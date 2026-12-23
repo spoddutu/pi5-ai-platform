@@ -5,6 +5,7 @@ import threading
 import time
 from typing import Callable
 
+from pi5_core.audio.mic_access import exclusive_microphone_access
 from pi5_core.audio.speech import SpeechOutput
 from pi5_core.audio.wake_word import WakeWordEngine
 
@@ -61,13 +62,10 @@ class AudioCoordinator:
         )
 
         with self._lock:
-            try:
-                self._wake_word.pause()
+            with exclusive_microphone_access(self._wake_word):
                 self._speech.speak(text, interrupt=interrupt, voice_hint=voice_hint)
                 if effective_cooldown > 0.0:
                     self._sleep_fn(effective_cooldown)
-            finally:
-                self._wake_word.resume()
 
     def stop_speaking(self) -> None:
         """Forward an immediate halt request to the underlying SpeechOutput."""

@@ -1,0 +1,4 @@
+{"sessionId": "2568c5", "timestamp": 1797967284786, "location": "cli.py:main", "message": "startup_config", "data": {"hardware": "pi5", "interactive": false, "scripted_wake": false, "wake_phrase": "hey coach", "pose_catalog_loaded": false, "wake_engine": "OpenWakeWordEngine"}, "hypothesisId": "H2", "runId": "pre-fix"}
+{"sessionId": "2568c5", "timestamp": 1797967286069, "location": "cli.py:_preflight_pi5_wake_deps", "message": "preflight_ok", "data": {}, "hypothesisId": "H8", "runId": "pre-fix"}
+{"sessionId": "2568c5", "timestamp": 1797967286069, "location": "cli.py:main", "message": "pi5_wake_preflight", "data": {"ok": true, "error": ""}, "hypothesisId": "H1", "runId": "pre-fix"}
+{"sessionId": "2568c5", "timestamp": 1797967286251, "location": "runner.py:run", "message": "lifecycle_started_waiting_for_wake", "data": {"app_name": "photobooth_coach"}, "hypothesisId": "H5", "runId": "pre-fix"}

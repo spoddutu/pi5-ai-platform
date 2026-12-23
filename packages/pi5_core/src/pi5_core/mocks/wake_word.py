@@ -73,6 +73,12 @@ class MockWakeWordEngine:
             self._is_paused = False
             self._resume_count += 1
 
+    def release_microphone(self) -> None:
+        self.pause()
+
+    def resume_microphone(self) -> None:
+        self.resume()
+
     def stop(self) -> None:
         with self._lock:
             self._is_running = False
