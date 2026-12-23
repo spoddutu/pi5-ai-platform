@@ -352,7 +352,10 @@ class PhotoBoothCoachFlow(AppLifecycle):
             message="entered_awaiting_ready",
             data={"listen_timeout_s": self._listen_timeout_seconds},
             hypothesis_id="H4",
+            run_id="post-fix",
         )
+        self._speak(ctx, READY_PROMPT_TEXT)
+        self._transition(sm, PhotoBoothState.AWAITING_READY.value)
         loop_idx = 0
         while True:
             loop_idx += 1

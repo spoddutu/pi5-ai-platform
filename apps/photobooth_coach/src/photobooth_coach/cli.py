@@ -213,6 +213,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Print sounddevice input indices and exit",
     )
     parser.add_argument(
+        "--piper-model",
+        type=Path,
+        default=None,
+        help="Piper ONNX voice path (default: PI5_PIPER_MODEL or ~/.local/share/piper/*.onnx)",
+    )
+    parser.add_argument(
+        "--aplay-device",
+        default=None,
+        help="ALSA device for TTS playback, e.g. plughw:2,0 for USB Anker (see aplay -l)",
+    )
+    parser.add_argument(
         "--scripted-wake",
         action="store_true",
         help="Emit one mock wake event after startup, then exit on teardown",
@@ -370,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
         on_display_command=_on_display_command,
         mic_device_index=args.mic_device,
         wake_model_name=args.wake_model,
+        piper_model=args.piper_model,
+        aplay_device=args.aplay_device,
     )
     wake_word = adapters.wake_word
     wake_config = WakeWordConfig(

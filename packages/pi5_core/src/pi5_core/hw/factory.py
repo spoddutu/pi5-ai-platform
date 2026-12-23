@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Literal
 
 from pi5_core.audio.input import SpeechInput
@@ -36,6 +37,8 @@ def create_adapters(
     on_display_command: Callable[[str], None] | None = None,
     mic_device_index: int | None = None,
     wake_model_name: str = "hey_jarvis",
+    piper_model: Path | str | None = None,
+    aplay_device: str | None = None,
 ) -> AdapterBundle:
     """Construct mock or Pi 5 hardware adapters without importing Pi-only deps at import time."""
     turns = list(scripted_speech_turns or ["yes", "ready", "done"])
@@ -65,7 +68,7 @@ def create_adapters(
             model_name=wake_model_name,
             device_index=mic_device_index,
         ),
-        speech=PiperSpeechOutput(),
+        speech=PiperSpeechOutput(model_path=piper_model, aplay_device=aplay_device),
         display=LocalWebDisplayAdapter(on_touch_command=on_display_command),
         local_speech_input=WhisperLocalSpeechInput(device_index=mic_device_index),
     )

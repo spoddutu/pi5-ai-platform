@@ -44,12 +44,20 @@ python -c "from openwakeword.utils import download_models; download_models(model
 
 The install script downloads `hey_jarvis` ONNX/TFLite weights from GitHub releases (network required once).
 
-Optional: download a Piper voice model (example):
+Optional: download a Piper voice model (required for spoken cues on Pi):
 
 ```bash
 mkdir -p ~/.local/share/piper
-# Place your .onnx voice under ~/.local/share/piper/
+cd ~/.local/share/piper
+# Example US voice (needs network once):
+curl -L -o en_US-lessac-medium.onnx \
+  'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx'
+curl -L -o en_US-lessac-medium.onnx.json \
+  'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json'
 ```
+
+TTS uses `aplay` on the ALSA **default** device unless you pass `--aplay-device plughw:CARD,0`
+(use `aplay -l` to find the Anker card number).
 
 ## Smoke test sequence
 

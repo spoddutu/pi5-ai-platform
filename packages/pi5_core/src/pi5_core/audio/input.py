@@ -18,11 +18,20 @@ def normalize_speech_intent(text: str | None) -> str | None:
     if text is None:
         return None
     normalized = re.sub(r"\s+", " ", text.strip().lower())
+    normalized = re.sub(r"[^\w\s']", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
     if not normalized:
         return None
     for intent, aliases in _INTENT_ALIASES.items():
         if normalized in aliases:
             return intent
+    words = set(normalized.split())
+    for intent, aliases in _INTENT_ALIASES.items():
+        if words.intersection(aliases):
+            return intent
+        for alias in aliases:
+            if " " in alias and alias in normalized:
+                return intent
     return normalized
 
 
