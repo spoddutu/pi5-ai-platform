@@ -83,11 +83,18 @@ TTS uses `aplay` on the ALSA **default** device unless you pass `--aplay-device 
    photobooth-coach --hardware pi5 -v
    ```
 
-   - Open the local display at `http://127.0.0.1:8765/` when the flow updates the screen.
+   On a desktop session (DISPLAY or Wayland set), Chromium opens fullscreen at
+   `http://127.0.0.1:8765/` at startup. The display HTTP server starts immediately so the
+   kiosk does not hit “connection refused” before the first wake. Over SSH without a
+   graphical session, use `--no-open-display` and open that URL on a connected monitor,
+   or browse from another machine with `--display-host 0.0.0.0` (LAN kiosk only).
+   Pass `--keep-display-open` to leave the browser running after the app exits.
    - Speak the **openWakeWord model phrase** (default model `hey_jarvis` → say **"hey jarvis"**). `--wake-phrase` only labels the session; it does not change what the detector listens for.
    - List mics: `photobooth-coach --list-mic-devices`. If the default input is wrong, pass `--mic-device <index>`.
    - Tune sensitivity: `--wake-min-confidence 0.4` (default `0.5`; older builds used `0.75`, which is often too strict).
-   - Use on-screen **[More Photos]** / **[Done]** during the QR share step (touch commands are emitted via the display callback).
+   - Use the touch UI for styles, templates, edits, **More photos**, and **Done** during
+     preview/share; pose and ready steps also expose **Yes** / **No** / **Ready** buttons
+     alongside voice.
 
 4. **Camera-only check (Python REPL on Pi)**
 

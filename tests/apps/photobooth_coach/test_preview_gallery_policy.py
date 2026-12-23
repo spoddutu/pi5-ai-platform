@@ -282,6 +282,8 @@ def test_display_command_queue_routes_touch_commands(
         gallery_root=tmp_path / "galleries",
         gallery_base_url="http://localhost:1",
         display_command_queue=command_queue,
+        listen_timeout_seconds=0.01,
+        qr_choice_timeout_seconds=0.01,
     )
     _start(flow, ctx)
     before = len(display.preview_paths)

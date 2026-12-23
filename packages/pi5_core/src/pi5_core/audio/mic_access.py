@@ -12,13 +12,27 @@ def exclusive_microphone_access(wake_word: WakeWordEngine) -> Iterator[None]:
     release = getattr(wake_word, "release_microphone", None)
     resume = getattr(wake_word, "resume_microphone", None)
     if release is not None and resume is not None:
-        release()
+        try:
+            release()
+        except Exception:
+            try:
+                resume()
+            except Exception:
+                pass
+            raise
         try:
             yield
         finally:
             resume()
     else:
-        wake_word.pause()
+        try:
+            wake_word.pause()
+        except Exception:
+            try:
+                wake_word.resume()
+            except Exception:
+                pass
+            raise
         try:
             yield
         finally:

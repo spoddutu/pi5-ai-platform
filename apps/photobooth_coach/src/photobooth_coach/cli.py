@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import shutil
+import subprocess
 import time
 import uuid
 from pathlib import Path
 from queue import Queue
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from subprocess import Popen
 
 from pi5_core.audio import (
     RoutedSpeechInput,
@@ -25,6 +32,7 @@ from pi5_core.runtime import AppContext, InMemoryEventBus, SingleAppRunner
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 
 from photobooth_coach.analyzer import MockPoseAnalyzer
+from photobooth_coach.display.kiosk_html import render_kiosk_page
 from photobooth_coach.display.photobooth_display import PhotoboothDisplay
 from photobooth_coach.display.preview_share import PreviewUiState, format_preview_ui_lines
 from photobooth_coach.gallery import DEFAULT_GALLERY_ROOT
@@ -110,6 +118,41 @@ def _venue_probe_for_cli(config: SttConfig) -> float:
         # Reachable host; latency still meaningful for routing.
         pass
     return (time.perf_counter() - start) * 1000.0
+
+
+def _launch_kiosk_browser(url: str) -> Popen[bytes] | None:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        logging.info(
+            "Skipping kiosk browser launch (no DISPLAY or WAYLAND_DISPLAY in environment)"
+        )
+        return None
+    for binary in ("chromium-browser", "chromium", "google-chrome", "google-chrome-stable"):
+        path = shutil.which(binary)
+        if path is None:
+            continue
+        return subprocess.Popen(
+            [
+                path,
+                "--kiosk",
+                "--noerrdialogs",
+                "--disable-session-crashed-bubble",
+                url,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    logging.warning("No Chromium/Chrome binary found; kiosk browser was not started")
+    return None
+
+
+def _configure_local_web_display(display: object, *, poses_dir: Path) -> None:
+    from pi5_core.hw.display import LocalWebDisplayAdapter
+
+    if not isinstance(display, LocalWebDisplayAdapter):
+        return
+    display.set_html_renderer(render_kiosk_page)
+    display.set_poses_dir(poses_dir)
+    display.start()
 
 
 def _print_venue_summary(result: VenueCheckResult) -> None:
@@ -344,6 +387,33 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Public base URL for gallery links (defaults to http://<gallery-host>:<gallery-port>)",
     )
+    parser.add_argument(
+        "--display-host",
+        default="127.0.0.1",
+        help="Bind address for the booth kiosk HTTP display (default loopback)",
+    )
+    parser.add_argument(
+        "--display-port",
+        type=int,
+        default=8765,
+        help="Port for the booth kiosk HTTP display",
+    )
+    parser.add_argument(
+        "--display-url",
+        default=None,
+        help="Kiosk browser URL (defaults to http://<display-host>:<display-port>/)",
+    )
+    parser.add_argument(
+        "--open-display",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Open Chromium in kiosk mode at startup (default on for --hardware pi5)",
+    )
+    parser.add_argument(
+        "--keep-display-open",
+        action="store_true",
+        help="Leave the kiosk browser running when the app exits",
+    )
     args = parser.parse_args(argv)
 
     if args.commands_file is not None and not args.interactive:
@@ -392,6 +462,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("photobooth_coach").setLevel(log_level)
 
+    open_display = (
+        args.open_display
+        if args.open_display is not None
+        else args.hardware == "pi5" and not args.interactive
+    )
+    display_url = (
+        args.display_url
+        or f"http://{args.display_host}:{args.display_port}/"
+    )
+
     display_command_queue: Queue[str] = Queue()
 
     def _on_display_command(command: str) -> None:
@@ -404,7 +484,14 @@ def main(argv: list[str] | None = None) -> int:
         wake_model_name=args.wake_model,
         piper_model=args.piper_model,
         aplay_device=args.aplay_device,
+        display_host=args.display_host,
+        display_port=args.display_port,
+        poses_dir=args.poses_dir,
     )
+    _configure_local_web_display(adapters.display, poses_dir=args.poses_dir)
+    kiosk_browser: Popen[bytes] | None = None
+    if open_display:
+        kiosk_browser = _launch_kiosk_browser(display_url)
     wake_word = adapters.wake_word
     wake_config = WakeWordConfig(
         phrases=(args.wake_phrase,),
@@ -543,6 +630,12 @@ def main(argv: list[str] | None = None) -> int:
         runner.run(ctx, lifecycle)
     finally:
         gallery_server.stop()
+        if kiosk_browser is not None and not args.keep_display_open:
+            kiosk_browser.terminate()
+            try:
+                kiosk_browser.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                kiosk_browser.kill()
     return 0
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass, field
+from queue import Queue
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -82,6 +83,8 @@ def _flow(
     ctx: AppContext | None = None,
     speech_input: MockSpeechInput | None = None,
     camera: MockCameraService | None = None,
+    listen_timeout_seconds: float | None = None,
+    qr_choice_timeout_seconds: float | None = None,
 ) -> tuple[PhotoBoothCoachFlow, AppContext]:
     if ctx is None:
         ctx = _make_context(
@@ -90,12 +93,16 @@ def _flow(
             camera=camera,
         )
     catalog = load_pose_catalog(sample_poses_dir)
-    flow = PhotoBoothCoachFlow(
-        analyzer,
-        pose_catalog=catalog,
-        gallery_root=tmp_path / "galleries",
-        gallery_base_url="http://test.local:8877",
-    )
+    flow_kwargs: dict[str, object] = {
+        "pose_catalog": catalog,
+        "gallery_root": tmp_path / "galleries",
+        "gallery_base_url": "http://test.local:8877",
+    }
+    if listen_timeout_seconds is not None:
+        flow_kwargs["listen_timeout_seconds"] = listen_timeout_seconds
+    if qr_choice_timeout_seconds is not None:
+        flow_kwargs["qr_choice_timeout_seconds"] = qr_choice_timeout_seconds
+    flow = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
     return flow, ctx
 
 
@@ -204,7 +211,14 @@ def test_no_response_reprompt_defaults_to_pose_groups(
         display=display,
         bus=bus,
     )
-    flow, _ = _flow(TrackingPoseAnalyzer(), tmp_path, sample_poses_dir, ctx=ctx)
+    flow, _ = _flow(
+        TrackingPoseAnalyzer(),
+        tmp_path,
+        sample_poses_dir,
+        ctx=ctx,
+        listen_timeout_seconds=0.01,
+        qr_choice_timeout_seconds=0.01,
+    )
 
     flow.start(ctx)
     _publish_wake(bus)
@@ -522,3 +536,22 @@ def test_single_app_runner_lifecycle_teardown(
             runner_retry.request_stop("ok")
 
     runner_retry.run(ctx_retry, QuickStop(MockPoseAnalyzer()))
+
+
+def test_listen_or_display_command_returns_touch_done_without_stt(
+    tmp_path: Path,
+) -> None:
+    command_queue: Queue[str] = Queue()
+    speech_input = MockSpeechInput(scripted_turns=[])
+    ctx = _make_context(tmp_path, speech_input=speech_input)
+    flow = PhotoBoothCoachFlow(
+        MockPoseAnalyzer(),
+        display_command_queue=command_queue,
+        listen_timeout_seconds=4.0,
+    )
+    flow.prepare_interactive_session(ctx)
+    command_queue.put("done")
+    loc = flow._listen_or_display_command(ctx, timeout_seconds=2.0)
+    assert loc.kind == "flow"
+    assert loc.flow_value == "done"
+    assert len(speech_input.history) == 0

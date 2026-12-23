@@ -4,7 +4,8 @@ from typing import Any
 
 from pi5_core.display.adapter import DisplayAdapter, QrShareView
 
-from photobooth_coach.display.preview_share import PhotoboothPreviewShareView, present_preview_share
+from photobooth_coach.display.kiosk_html import preview_view_to_payload
+from photobooth_coach.display.preview_share import PhotoboothPreviewShareView
 
 
 class PhotoboothDisplay:
@@ -33,7 +34,19 @@ class PhotoboothDisplay:
         self._last_preview_path = view.preview_image_path
         self._last_preview_url = view.preview_image_url
         self._last_variant_paths = view.saved_variant_paths
-        present_preview_share(self._inner, view)
+        show_state = getattr(self._inner, "show_photobooth_preview_share_state", None)
+        if callable(show_state):
+            show_state(preview_view_to_payload(view))
+            return
+        merged_options = view.touch_commands + view.share_options
+        qr_payload = view.qr_payload if view.show_gallery_qr else "preview-only"
+        self._inner.show_qr_share(
+            QrShareView(
+                qr_payload=qr_payload,
+                share_options=merged_options,
+                photo_count=view.photo_count,
+            )
+        )
 
     def show_qr_share(self, view: QrShareView) -> None:
         self._inner.show_qr_share(view)

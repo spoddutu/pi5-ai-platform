@@ -39,6 +39,9 @@ def create_adapters(
     wake_model_name: str = "hey_jarvis",
     piper_model: Path | str | None = None,
     aplay_device: str | None = None,
+    display_host: str = "127.0.0.1",
+    display_port: int = 8765,
+    poses_dir: Path | str | None = None,
 ) -> AdapterBundle:
     """Construct mock or Pi 5 hardware adapters without importing Pi-only deps at import time."""
     turns = list(scripted_speech_turns or ["yes", "ready", "done"])
@@ -69,6 +72,11 @@ def create_adapters(
             device_index=mic_device_index,
         ),
         speech=PiperSpeechOutput(model_path=piper_model, aplay_device=aplay_device),
-        display=LocalWebDisplayAdapter(on_touch_command=on_display_command),
+        display=LocalWebDisplayAdapter(
+            host=display_host,
+            port=display_port,
+            on_touch_command=on_display_command,
+            poses_dir=poses_dir,
+        ),
         local_speech_input=WhisperLocalSpeechInput(device_index=mic_device_index),
     )

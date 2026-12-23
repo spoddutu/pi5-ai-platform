@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import html
 import json
+import mimetypes
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
-from urllib.parse import parse_qs
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote
 
 from pi5_core.display.adapter import PoseGroupDisplay, QrShareView, XMarkView
 
 TouchCommandCallback = Callable[[str], None]
+HtmlRenderer = Callable[[str, dict[str, Any]], str]
 
 
 @dataclass
@@ -30,15 +33,32 @@ class LocalWebDisplayAdapter:
         host: str = "127.0.0.1",
         port: int = 8765,
         on_touch_command: TouchCommandCallback | None = None,
+        poses_dir: Path | str | None = None,
+        html_renderer: HtmlRenderer | None = None,
     ) -> None:
         self._host = host
         self._port = port
         self._on_touch_command = on_touch_command
+        self._poses_dir = Path(poses_dir).expanduser() if poses_dir else None
+        self._html_renderer = html_renderer
         self._lock = threading.RLock()
         self._state = _DisplayState()
         self._closed = False
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def set_html_renderer(self, renderer: HtmlRenderer | None) -> None:
+        with self._lock:
+            self._html_renderer = renderer
+
+    def set_poses_dir(self, poses_dir: Path | str | None) -> None:
+        with self._lock:
+            self._poses_dir = Path(poses_dir).expanduser() if poses_dir else None
+
+    def start(self) -> None:
+        """Start the HTTP server before the first ``show_*`` call."""
+        with self._lock:
+            self._ensure_started_locked()
 
     def show_pose_groups(self, groups: Sequence[PoseGroupDisplay]) -> None:
         with self._lock:
@@ -57,6 +77,29 @@ class LocalWebDisplayAdapter:
                     ]
                 },
             )
+
+    def show_voice_prompt(
+        self,
+        *,
+        title: str,
+        subtitle: str,
+        buttons: Sequence[tuple[str, str]],
+    ) -> None:
+        with self._lock:
+            self._ensure_started_locked()
+            self._state = _DisplayState(
+                kind="voice_prompt",
+                payload={
+                    "title": title,
+                    "subtitle": subtitle,
+                    "buttons": list(buttons),
+                },
+            )
+
+    def show_photobooth_preview_share_state(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._ensure_started_locked()
+            self._state = _DisplayState(kind="photobooth_preview", payload=dict(payload))
 
     def show_x_mark(self, view: XMarkView) -> None:
         with self._lock:
@@ -117,6 +160,9 @@ class LocalWebDisplayAdapter:
                 if self.path.startswith("/state"):
                     self._respond_json(parent._snapshot())
                     return
+                if self.path.startswith("/poses/"):
+                    self._serve_pose_asset()
+                    return
                 if self.path == "/" or self.path.startswith("/?"):
                     self._respond_html(parent._render_html())
                     return
@@ -126,10 +172,38 @@ class LocalWebDisplayAdapter:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length).decode("utf-8") if length else ""
                 params = parse_qs(body)
-                command = (params.get("command") or [""])[0]
-                if command in ("more_photos", "done") and parent._on_touch_command is not None:
+                command = (params.get("command") or [""])[0].strip()
+                if command and parent._on_touch_command is not None:
                     parent._on_touch_command(command)
                 self._respond_json({"ok": True, "command": command})
+
+            def _serve_pose_asset(self) -> None:
+                root = parent._poses_dir
+                if root is None or not root.is_dir():
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                rel = unquote(self.path[len("/poses/") :])
+                if not rel or ".." in rel.replace("\\", "/"):
+                    self.send_error(HTTPStatus.FORBIDDEN)
+                    return
+                file_path = (root / rel).resolve()
+                try:
+                    file_path.relative_to(root.resolve())
+                except ValueError:
+                    self.send_error(HTTPStatus.FORBIDDEN)
+                    return
+                if not file_path.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                data = file_path.read_bytes()
+                mime, _ = mimetypes.guess_type(str(file_path))
+                if mime is None:
+                    mime = "application/octet-stream"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def _respond_json(self, payload: dict[str, Any]) -> None:
                 raw = json.dumps(payload).encode("utf-8")
@@ -164,6 +238,9 @@ class LocalWebDisplayAdapter:
         snap = self._snapshot()
         kind = snap["kind"]
         payload = snap["payload"]
+        renderer = self._html_renderer
+        if renderer is not None:
+            return renderer(kind, payload)
 
         body = "<p>Waiting for booth…</p>"
         if kind == "pose_groups":

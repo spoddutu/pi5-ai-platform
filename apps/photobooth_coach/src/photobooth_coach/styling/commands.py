@@ -8,6 +8,7 @@ from photobooth_coach.styling.config import StyleMode
 _STYLE_RE = re.compile(r"^style:(?P<style>[a-z0-9_-]+)(?:\s+(?P<flags>.+))?$")
 _MODE_RE = re.compile(r"^mode:(?P<mode>auto|cloud|local)$")
 _TEMPLATE_RE = re.compile(r"^template:(?P<template_id>[a-z0-9_-]+)$")
+_INTENT_RE = re.compile(r"^intent:(?P<intent>yes|no|ready|more_time)$")
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,11 @@ class DoneCommand:
     kind: str = "done"
 
 
+@dataclass(frozen=True)
+class FlowIntentCommand:
+    intent: str
+
+
 BoothCommand = (
     StyleCommand
     | ModeCommand
@@ -61,7 +67,18 @@ BoothCommand = (
     | SaveVariantCommand
     | MorePhotosCommand
     | DoneCommand
+    | FlowIntentCommand
 )
+
+
+def parse_flow_intent_command(text: str | None) -> FlowIntentCommand | None:
+    if text is None:
+        return None
+    normalized = re.sub(r"\s+", " ", text.strip().lower())
+    match = _INTENT_RE.match(normalized)
+    if match:
+        return FlowIntentCommand(intent=match.group("intent"))
+    return None
 
 
 def parse_booth_command(text: str | None) -> BoothCommand | None:
@@ -70,6 +87,10 @@ def parse_booth_command(text: str | None) -> BoothCommand | None:
     normalized = re.sub(r"\s+", " ", text.strip().lower())
     if not normalized:
         return None
+
+    intent_command = parse_flow_intent_command(normalized)
+    if intent_command is not None:
+        return intent_command
 
     mode_match = _MODE_RE.match(normalized)
     if mode_match:

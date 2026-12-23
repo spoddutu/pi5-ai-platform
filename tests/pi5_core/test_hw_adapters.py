@@ -109,10 +109,36 @@ def test_cli_parses_hardware_mock_and_pi5() -> None:
 
         runner.reset_mock()
         with patch.object(cli, "create_adapters") as create_mock:
-            fake = create_adapters("mock")
-            create_mock.return_value = fake
-            pi5_exit = cli.main(["--hardware", "pi5", "--scripted-wake"])
-            assert pi5_exit == 0
+            with patch.object(cli, "_preflight_pi5_tts", return_value=None):
+                fake = create_adapters("mock")
+                create_mock.return_value = fake
+                pi5_exit = cli.main(["--hardware", "pi5", "--scripted-wake"])
+                assert pi5_exit == 0
             create_mock.assert_called_once()
             assert create_mock.call_args.args[0] == "pi5"
             assert "on_display_command" in create_mock.call_args.kwargs
+
+
+def test_cli_does_not_launch_kiosk_browser_on_mock_by_default() -> None:
+    with patch.object(cli, "SingleAppRunner") as runner_cls:
+        with patch.object(cli, "_launch_kiosk_browser") as launch:
+            runner = runner_cls.return_value
+            runner.run.side_effect = lambda *_args, **_kwargs: None
+            exit_code = cli.main(["--hardware", "mock", "--scripted-wake"])
+            assert exit_code == 0
+            launch.assert_not_called()
+
+
+def test_cli_can_open_kiosk_browser_on_pi5() -> None:
+    with patch.object(cli, "SingleAppRunner") as runner_cls:
+        with patch.object(cli, "create_adapters") as create_mock:
+            with patch.object(cli, "_preflight_pi5_tts", return_value=None):
+                with patch.object(cli, "_launch_kiosk_browser") as launch:
+                    create_mock.return_value = create_adapters("mock")
+                    runner = runner_cls.return_value
+                    runner.run.side_effect = lambda *_args, **_kwargs: None
+                    exit_code = cli.main(
+                        ["--hardware", "pi5", "--scripted-wake", "--open-display"]
+                    )
+                    assert exit_code == 0
+                    launch.assert_called_once()

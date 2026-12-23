@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pi5_core.audio import SpeechInput, WakeWordConfig
 from pi5_core.audio.coordinator import AudioCoordinator
@@ -40,12 +42,14 @@ from photobooth_coach.styling.commands import (
     DoneCommand,
     EditActionCommand,
     EditAdjustCommand,
+    FlowIntentCommand,
     ModeCommand,
     MorePhotosCommand,
     SaveVariantCommand,
     StyleCommand,
     TemplateCommand,
     parse_booth_command,
+    parse_flow_intent_command,
 )
 from photobooth_coach.styling.config import StyleMode
 from photobooth_coach.styling.router import RoutedStyleEngine, StyleResult
@@ -118,6 +122,13 @@ def _intent_from_result(result: SpeechListenResult) -> str | None:
     if result.intent:
         return result.intent
     return normalize_speech_intent(result.text)
+
+
+@dataclass(frozen=True)
+class ListenOrCommand:
+    kind: Literal["flow", "speech", "timeout"]
+    flow_value: str | None = None
+    speech: SpeechListenResult | None = None
 
 
 class PhotoBoothCoachFlow(AppLifecycle):
@@ -277,6 +288,7 @@ class PhotoBoothCoachFlow(AppLifecycle):
 
         self._transition(sm, PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
         self._speak(ctx, GREETING_TEXT)
+        self._show_pose_preference_prompt(ctx)
         preference = self._listen_pose_preference(ctx)
 
         if preference is True:
@@ -309,20 +321,33 @@ class PhotoBoothCoachFlow(AppLifecycle):
 
     def _listen_pose_preference(self, ctx: AppContext) -> bool | None:
         """Return True for yes, False for no, None if defaulted to poses after timeout."""
-        first = self._listen(ctx)
-        intent = _intent_from_result(first)
+        self._transition(
+            ctx.state_machine,
+            PhotoBoothState.AWAITING_POSE_PREFERENCE.value,
+        )
+        first = self._listen_or_display_command(
+            ctx,
+            timeout_seconds=self._listen_timeout_seconds,
+            flow_commands=frozenset({"yes", "no"}),
+        )
+        intent = self._intent_from_listen_or_command(first)
         if intent == "yes":
             return True
         if intent == "no":
             return False
-        if first.has_response:
+        if first.kind == "speech" and first.speech is not None and first.speech.has_response:
             return True
 
         self._transition(ctx.state_machine, PhotoBoothState.SPEAKING.value)
         self._speak(ctx, POSE_REPROMPT_TEXT)
         self._transition(ctx.state_machine, PhotoBoothState.AWAITING_POSE_PREFERENCE.value)
-        second = self._listen(ctx)
-        intent2 = _intent_from_result(second)
+        self._show_pose_preference_prompt(ctx)
+        second = self._listen_or_display_command(
+            ctx,
+            timeout_seconds=self._listen_timeout_seconds,
+            flow_commands=frozenset({"yes", "no"}),
+        )
+        intent2 = self._intent_from_listen_or_command(second)
         if intent2 == "yes":
             return True
         if intent2 == "no":
@@ -351,19 +376,42 @@ class PhotoBoothCoachFlow(AppLifecycle):
         self._transition(sm, PhotoBoothState.AWAITING_READY.value)
         self._speak(ctx, READY_PROMPT_TEXT)
         self._transition(sm, PhotoBoothState.AWAITING_READY.value)
+        self._show_awaiting_ready_prompt(ctx)
         while True:
-            result = self._listen(ctx)
-            intent = _intent_from_result(result)
+            result = self._listen_or_display_command(
+                ctx,
+                timeout_seconds=self._listen_timeout_seconds,
+                flow_commands=frozenset({"ready", "more_time", "yes", "no"}),
+            )
+            if result.kind == "timeout":
+                break
+            intent = self._intent_from_listen_or_command(result)
             if intent == "more_time":
                 self._speak(ctx, MORE_TIME_ACK_TEXT)
                 self._speak(ctx, READY_PROMPT_TEXT)
-                ready_result = self._listen(ctx, timeout_seconds=self._listen_timeout_seconds)
-                if _intent_from_result(ready_result) != "ready" and not ready_result.has_response:
+                self._show_awaiting_ready_prompt(ctx)
+                ready = self._listen_or_display_command(
+                    ctx,
+                    timeout_seconds=self._listen_timeout_seconds,
+                    flow_commands=frozenset({"ready", "yes"}),
+                )
+                ready_intent = self._intent_from_listen_or_command(ready)
+                if ready_intent not in ("ready", "yes") and (
+                    ready.kind != "speech"
+                    or ready.speech is None
+                    or not ready.speech.has_response
+                ):
                     continue
                 break
-            if intent == "ready" or intent == "yes" or not result.has_response:
+            if intent == "ready" or intent == "yes":
                 break
             if intent == "no":
+                break
+            if (
+                result.kind == "speech"
+                and result.speech is not None
+                and not result.speech.has_response
+            ):
                 break
 
     def _run_x_mark_capture(self, ctx: AppContext) -> bool:
@@ -447,13 +495,21 @@ class PhotoBoothCoachFlow(AppLifecycle):
             'Say "save variant", "More Photos", or "Done" when finished.',
         )
         while True:
-            routed = self._drain_display_commands(ctx)
-            if routed == "more_photos":
-                return "more_photos"
-            if routed == "done":
+            loc = self._listen_or_display_command(
+                ctx,
+                timeout_seconds=self._qr_choice_timeout_seconds,
+            )
+            if loc.kind == "flow":
+                if loc.flow_value == "more_photos":
+                    return "more_photos"
+                if loc.flow_value == "done":
+                    return "done"
+                continue
+            if loc.kind == "timeout":
                 return "done"
-
-            result = self._listen(ctx, timeout_seconds=self._qr_choice_timeout_seconds)
+            result = loc.speech
+            if result is None:
+                return "done"
             intent = _intent_from_result(result)
             if intent == "more_photos":
                 return "more_photos"
@@ -757,6 +813,77 @@ class PhotoBoothCoachFlow(AppLifecycle):
             raise RuntimeError("PhotoBoothCoachFlow requires AppContext.speech_input")
         return ctx.speech_input
 
+    def _show_pose_preference_prompt(self, ctx: AppContext) -> None:
+        display = ctx.display
+        if display is None:
+            return
+        show_prompt = getattr(display, "show_voice_prompt", None)
+        if not callable(show_prompt):
+            inner = getattr(display, "_inner", display)
+            show_prompt = getattr(inner, "show_voice_prompt", None)
+        if callable(show_prompt):
+            show_prompt(
+                title="Pose ideas",
+                subtitle=GREETING_TEXT,
+                buttons=(
+                    ("Yes, show poses", "intent:yes"),
+                    ("No thanks", "intent:no"),
+                ),
+            )
+
+    def _show_awaiting_ready_prompt(self, ctx: AppContext) -> None:
+        display = ctx.display
+        if display is None:
+            return
+        show_prompt = getattr(display, "show_voice_prompt", None)
+        if not callable(show_prompt):
+            inner = getattr(display, "_inner", display)
+            show_prompt = getattr(inner, "show_voice_prompt", None)
+        if callable(show_prompt):
+            show_prompt(
+                title="Ready to shoot?",
+                subtitle=READY_PROMPT_TEXT,
+                buttons=(
+                    ("Ready", "intent:ready"),
+                    ("More time", "intent:more_time"),
+                ),
+            )
+
+    @staticmethod
+    def _intent_from_listen_or_command(loc: ListenOrCommand) -> str | None:
+        if loc.kind == "flow" and loc.flow_value is not None:
+            return loc.flow_value
+        if loc.kind == "speech" and loc.speech is not None:
+            return _intent_from_result(loc.speech)
+        return None
+
+    def _listen_or_display_command(
+        self,
+        ctx: AppContext,
+        *,
+        timeout_seconds: float,
+        flow_commands: frozenset[str] | None = None,
+    ) -> ListenOrCommand:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ListenOrCommand(kind="timeout")
+
+            routed = self._drain_display_commands(
+                ctx,
+                flow_commands=flow_commands,
+            )
+            if routed == "more_photos" or routed == "done":
+                return ListenOrCommand(kind="flow", flow_value=routed)
+            if flow_commands and routed in flow_commands:
+                return ListenOrCommand(kind="flow", flow_value=routed)
+
+            chunk = min(1.0, remaining)
+            speech_result = self._listen(ctx, timeout_seconds=chunk)
+            if not speech_result.timed_out:
+                return ListenOrCommand(kind="speech", speech=speech_result)
+
     def _listen(
         self,
         ctx: AppContext,
@@ -981,7 +1108,12 @@ class PhotoBoothCoachFlow(AppLifecycle):
         if queue is not None:
             queue.put(command)
 
-    def _drain_display_commands(self, ctx: AppContext) -> str | None:
+    def _drain_display_commands(
+        self,
+        ctx: AppContext,
+        *,
+        flow_commands: frozenset[str] | None = None,
+    ) -> str | None:
         queue = self._display_command_queue
         if queue is None:
             return None
@@ -991,7 +1123,14 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 raw = queue.get_nowait()
             except Empty:
                 break
+            intent_command = parse_flow_intent_command(raw)
+            if intent_command is not None:
+                if flow_commands is None or intent_command.intent in flow_commands:
+                    return intent_command.intent
+                continue
             command = parse_booth_command(raw)
+            if isinstance(command, FlowIntentCommand):
+                continue
             if command is not None:
                 result = self._apply_booth_command(ctx, command)
                 if result in ("more_photos", "done"):
