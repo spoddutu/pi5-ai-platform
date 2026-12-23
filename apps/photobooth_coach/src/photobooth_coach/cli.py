@@ -55,6 +55,27 @@ _PI5_WAKE_INSTALL_HINT = (
 )
 
 
+def _preflight_pi5_tts(*, piper_model: Path | None) -> str | None:
+    import shutil
+
+    from pi5_core.events import CoreError
+    from pi5_core.hw.speech_output import resolve_piper_model_path
+
+    if shutil.which("aplay") is None:
+        return (
+            "Playback binary 'aplay' not found. "
+            "Install alsa-utils: sudo apt install -y alsa-utils"
+        )
+    try:
+        resolve_piper_model_path(piper_model)
+    except CoreError as exc:
+        return (
+            f"{exc} "
+            "Run ./scripts/install_pi5_extras.sh from the repo root to download a default voice."
+        )
+    return None
+
+
 def _preflight_pi5_wake_deps() -> str | None:
     import importlib.util
 
@@ -505,16 +526,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
 
-    if (
-        args.hardware == "pi5"
-        and not args.interactive
-        and type(wake_word).__name__ == "OpenWakeWordEngine"
-    ):
-        dep_error = _preflight_pi5_wake_deps()
-        if dep_error is not None:
-            logging.error("%s", dep_error)
+    if args.hardware == "pi5" and not args.interactive:
+        tts_error = _preflight_pi5_tts(piper_model=args.piper_model)
+        if tts_error is not None:
+            logging.error("%s", tts_error)
             gallery_server.stop()
             return 1
+        if type(wake_word).__name__ == "OpenWakeWordEngine":
+            dep_error = _preflight_pi5_wake_deps()
+            if dep_error is not None:
+                logging.error("%s", dep_error)
+                gallery_server.stop()
+                return 1
 
     try:
         runner.run(ctx, lifecycle)

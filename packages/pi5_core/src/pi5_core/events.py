@@ -22,7 +22,7 @@ class CoreErrorCode(StrEnum):
     RESOURCE_BUSY = "resource_busy"
 
 
-@dataclass(frozen=True)
+@dataclass
 class CoreError(Exception):
     code: CoreErrorCode
     message: str

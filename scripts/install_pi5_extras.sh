@@ -38,3 +38,24 @@ from pi5_core.hw._deps import require_sounddevice
 require_sounddevice(install_hint="see PI5_BRINGUP.md")
 print(f"Pi 5 wake-word stack OK (openwakeword, inference={framework})")
 PY
+
+PIPER_DIR="${HOME}/.local/share/piper"
+PIPER_MODEL="${PIPER_DIR}/en_US-lessac-medium.onnx"
+PIPER_JSON="${PIPER_DIR}/en_US-lessac-medium.onnx.json"
+PIPER_BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium"
+
+mkdir -p "${PIPER_DIR}"
+if [[ ! -f "${PIPER_MODEL}" ]]; then
+  echo "Downloading Piper voice en_US-lessac-medium..."
+  curl -fsSL -o "${PIPER_MODEL}" "${PIPER_BASE}/en_US-lessac-medium.onnx"
+  curl -fsSL -o "${PIPER_JSON}" "${PIPER_BASE}/en_US-lessac-medium.onnx.json"
+else
+  echo "Piper voice already present: ${PIPER_MODEL}"
+fi
+
+python - <<'PY'
+from pi5_core.hw.speech_output import resolve_piper_model_path
+
+path = resolve_piper_model_path()
+print(f"Pi 5 TTS OK (piper model={path})")
+PY

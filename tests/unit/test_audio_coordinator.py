@@ -68,6 +68,33 @@ def test_audio_coordinator_enforces_pause_speak_cooldown_resume_order() -> None:
     assert len(wake_events) == 2
 
 
+def test_audio_coordinator_guarantees_resume_on_speech_error_with_mic_release() -> None:
+    timeline: list[str] = []
+
+    class ReleaseWakeEngine(MockWakeWordEngine):
+        def release_microphone(self) -> None:
+            timeline.append("release")
+            self.pause()
+
+        def resume_microphone(self) -> None:
+            timeline.append("resume_mic")
+            self.resume()
+
+    wake = ReleaseWakeEngine()
+    wake.start(WakeWordConfig(phrases=("hey pi",)), lambda _e: None)
+    speech = MockSpeechOutput(
+        fail_on_speak=CoreError(CoreErrorCode.AUDIO_DEVICE_ERROR, "no piper model")
+    )
+    coordinator = AudioCoordinator(wake, speech, cooldown_seconds=0.0)
+
+    with pytest.raises(CoreError) as exc_info:
+        coordinator.speak("Hello")
+
+    assert exc_info.value.message == "no piper model"
+    assert timeline == ["release", "resume_mic"]
+    assert wake.is_paused is False
+
+
 def test_audio_coordinator_guarantees_resume_on_speech_error() -> None:
     timeline: list[str] = []
 
