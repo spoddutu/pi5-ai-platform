@@ -51,20 +51,8 @@ class WhisperLocalSpeechInput:
         numpy = require_module("numpy", install_hint=_INSTALL_HINT)
         whisper = require_module("whisper", install_hint=_INSTALL_HINT)
 
-        from pi5_core._agent_debug_log import agent_debug_log
-
         duration = max(0.1, float(timeout_seconds))
         mic_index = resolve_input_device_index(sd, self._device_index)
-        agent_debug_log(
-            location="speech_input.py:listen",
-            message="listen_start",
-            data={
-                "timeout_s": duration,
-                "mic_index": mic_index,
-                "model_loaded": self._model is not None,
-            },
-            hypothesis_id="H2",
-        )
         host_sample_rate = resolve_input_samplerate(
             sd, mic_index, preferred=self._sample_rate_hz
         )
@@ -85,38 +73,14 @@ class WhisperLocalSpeechInput:
             to_rate=self._sample_rate_hz,
         )
         if audio.size == 0 or float(numpy.max(numpy.abs(audio))) < 1e-4:
-            agent_debug_log(
-                location="speech_input.py:listen",
-                message="listen_silent",
-                data={"mic_index": mic_index},
-                hypothesis_id="H3",
-            )
             return SpeechListenResult(timed_out=True)
 
         model = self._get_model(whisper)
-        agent_debug_log(
-            location="speech_input.py:listen",
-            message="whisper_transcribe_start",
-            data={"mic_index": mic_index, "audio_samples": int(audio.size)},
-            hypothesis_id="H2",
-        )
         result = model.transcribe(audio, fp16=False)
         text = (result.get("text") or "").strip()
         if not text:
-            agent_debug_log(
-                location="speech_input.py:listen",
-                message="listen_empty_transcript",
-                data={"mic_index": mic_index},
-                hypothesis_id="H3",
-            )
             return SpeechListenResult(timed_out=True)
         intent = normalize_speech_intent(text)
-        agent_debug_log(
-            location="speech_input.py:listen",
-            message="listen_done",
-            data={"text": text[:120], "intent": intent},
-            hypothesis_id="H1",
-        )
         return SpeechListenResult(text=text, intent=intent or text)
 
     def close(self) -> None:

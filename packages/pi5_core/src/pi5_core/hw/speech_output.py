@@ -191,8 +191,6 @@ class PiperSpeechOutput:
         if not text.strip():
             return
 
-        from pi5_core._agent_debug_log import agent_debug_log
-
         model_path = self._model_path
         if model_path is None:
             model_path = resolve_piper_model_path()
@@ -203,20 +201,6 @@ class PiperSpeechOutput:
             piper_binary=self._piper_binary,
             aplay_binary=self._aplay_binary,
             aplay_device=self._aplay_device,
-        )
-
-        agent_debug_log(
-            location="speech_output.py:speak",
-            message="speak_start",
-            data={
-                "text_len": len(text),
-                "model_path": str(model_path),
-                "aplay_device": self._aplay_device,
-                "cmd_piper": cmd_piper,
-                "cmd_aplay": cmd_aplay,
-            },
-            hypothesis_id="H7",
-            run_id="post-fix",
         )
 
         if shutil.which(self._aplay_binary) is None:
@@ -267,18 +251,6 @@ class PiperSpeechOutput:
                 piper_stderr = piper_proc.stderr.read()
             if aplay_proc.stderr is not None:
                 aplay_stderr = aplay_proc.stderr.read()
-            agent_debug_log(
-                location="speech_output.py:speak",
-                message="speak_finished",
-                data={
-                    "piper_rc": piper_rc,
-                    "aplay_rc": aplay_rc,
-                    "piper_stderr": piper_stderr.decode("utf-8", errors="replace")[:400],
-                    "aplay_stderr": aplay_stderr.decode("utf-8", errors="replace")[:400],
-                },
-                hypothesis_id="H7",
-                run_id="post-fix",
-            )
             if piper_rc != 0 or aplay_rc != 0:
                 detail = (
                     piper_stderr.decode("utf-8", errors="replace").strip()
