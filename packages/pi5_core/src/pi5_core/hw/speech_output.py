@@ -52,6 +52,19 @@ class PiperSpeechOutput:
         if not text.strip():
             return
 
+        from pi5_core._agent_debug_log import agent_debug_log
+
+        agent_debug_log(
+            location="speech_output.py:speak",
+            message="speak_start",
+            data={
+                "text_len": len(text),
+                "has_model": self._model_path is not None,
+                "aplay_binary": self._aplay_binary,
+            },
+            hypothesis_id="H7",
+        )
+
         if shutil.which(self._piper_binary) is None:
             require_module("piper", install_hint=_INSTALL_HINT)
 
@@ -99,8 +112,14 @@ class PiperSpeechOutput:
         try:
             piper_proc.stdin.write(text.encode("utf-8"))
             piper_proc.stdin.close()
-            piper_proc.wait(timeout=60.0)
-            aplay_proc.wait(timeout=120.0)
+            piper_rc = piper_proc.wait(timeout=60.0)
+            aplay_rc = aplay_proc.wait(timeout=120.0)
+            agent_debug_log(
+                location="speech_output.py:speak",
+                message="speak_finished",
+                data={"piper_rc": piper_rc, "aplay_rc": aplay_rc},
+                hypothesis_id="H7",
+            )
         finally:
             with self._lock:
                 self._process = None

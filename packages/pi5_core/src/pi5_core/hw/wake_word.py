@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import logging
 import threading
 import time
@@ -32,43 +31,6 @@ def _openwakeword_inference_framework() -> str:
     return "onnx"
 
 
-def _agent_debug_log(
-    location: str,
-    message: str,
-    data: dict[str, object],
-    *,
-    hypothesis_id: str,
-    run_id: str = "pre-fix",
-) -> None:
-    # #region agent log
-    root = Path(__file__).resolve()
-    for _ in range(12):
-        if (root / "pyproject.toml").is_file():
-            break
-        if root.parent == root:
-            return
-        root = root.parent
-    payload = {
-        "sessionId": "89c2cd",
-        "timestamp": int(time.time() * 1000),
-        "location": location,
-        "message": message,
-        "data": data,
-        "hypothesisId": hypothesis_id,
-        "runId": run_id,
-    }
-    log_paths = (root / ".cursor" / "debug-89c2cd.log", root / "debug-89c2cd.log")
-    line = json.dumps(payload) + "\n"
-    for log_path in log_paths:
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-        except OSError:
-            pass
-    # #endregion
-
-
 def _ensure_openwakeword_models(model_name: str, *, inference_framework: str) -> None:
     """Download openWakeWord weights when the pip package ships without bundled files."""
     import openwakeword
@@ -82,12 +44,6 @@ def _ensure_openwakeword_models(model_name: str, *, inference_framework: str) ->
     if candidate_paths and all(Path(path).is_file() for path in candidate_paths):
         return
 
-    _agent_debug_log(
-        "wake_word.py:_ensure_openwakeword_models",
-        "downloading_models",
-        {"model_name": model_name, "inference_framework": inference_framework},
-        hypothesis_id="H7",
-    )
     download_models(model_names=[model_name])
 
 
@@ -117,58 +73,21 @@ class OpenWakeWordEngine:
         with self._lock:
             self._paused = True
         self._mic_released.set()
-        _agent_debug_log(
-            "wake_word.py:release_microphone",
-            "mic_released",
-            {},
-            hypothesis_id="H20",
-            run_id="post-fix",
-        )
 
     def resume_microphone(self) -> None:
         """Re-open wake-word capture after :meth:`release_microphone`."""
         self._mic_released.clear()
         with self._lock:
             self._paused = False
-        _agent_debug_log(
-            "wake_word.py:resume_microphone",
-            "mic_resumed",
-            {},
-            hypothesis_id="H20",
-            run_id="post-fix",
-        )
 
     def start(self, config: WakeWordConfig, on_wake: WakeCallback) -> None:
-        _agent_debug_log(
-            "wake_word.py:start",
-            "before_require_modules",
-            {"phrases": list(config.phrases), "model_name": self._model_name},
-            hypothesis_id="H1",
-        )
         framework = _openwakeword_inference_framework()
-        try:
-            require_module("openwakeword", install_hint=_INSTALL_HINT)
-            require_sounddevice(install_hint=_INSTALL_HINT)
-            require_module("numpy", install_hint=_INSTALL_HINT)
-            if framework == "onnx":
-                require_module("onnxruntime", install_hint=_INSTALL_HINT)
-        except Exception as exc:
-            _agent_debug_log(
-                "wake_word.py:start",
-                "require_modules_failed",
-                {"error_type": type(exc).__name__, "error": str(exc)},
-                hypothesis_id="H1",
-            )
-            raise
-        _agent_debug_log(
-            "wake_word.py:start",
-            "deps_ok_starting_worker",
-            {
-                "model_name": self._model_name,
-                "inference_framework": framework,
-            },
-            hypothesis_id="H6",
-        )
+        require_module("openwakeword", install_hint=_INSTALL_HINT)
+        require_sounddevice(install_hint=_INSTALL_HINT)
+        require_module("numpy", install_hint=_INSTALL_HINT)
+        if framework == "onnx":
+            require_module("onnxruntime", install_hint=_INSTALL_HINT)
+
         with self._lock:
             if self._running:
                 return
@@ -222,12 +141,6 @@ class OpenWakeWordEngine:
 
             framework = _openwakeword_inference_framework()
             _ensure_openwakeword_models(self._model_name, inference_framework=framework)
-            _agent_debug_log(
-                "wake_word.py:_listen_loop",
-                "loading_oww_model",
-                {"model_name": self._model_name, "inference_framework": framework},
-                hypothesis_id="H6",
-            )
             model: Any = Model(
                 wakeword_models=[self._model_name],
                 inference_framework=framework,
@@ -269,26 +182,6 @@ class OpenWakeWordEngine:
                         oww_sample_rate,
                         self._model_name,
                     )
-                    default_sr = float(device_info.get("default_samplerate") or 0)
-                    max_in_ch = int(device_info.get("max_input_channels") or 0)
-                    _agent_debug_log(
-                        "wake_word.py:_listen_loop",
-                        "mic_stream_config",
-                        {
-                            "mic_index": mic_index,
-                            "stream_device_arg": self._device_index,
-                            "mic_name": str(device_info.get("name")),
-                            "oww_sample_rate": oww_sample_rate,
-                            "host_sample_rate": host_sample_rate,
-                            "host_blocksize": host_blocksize,
-                            "default_samplerate": default_sr,
-                            "max_input_channels": max_in_ch,
-                            "frame_size": frame_size,
-                            "min_confidence": min_conf,
-                            "model_name": self._model_name,
-                        },
-                        hypothesis_id="H1",
-                    )
                     logged_config = True
 
                 diag_counter = 0
@@ -298,12 +191,6 @@ class OpenWakeWordEngine:
                     nonlocal diag_counter, pcm_buffer
                     if status:
                         logger.warning("Wake mic stream status: %s", status)
-                        _agent_debug_log(
-                            "wake_word.py:audio_callback",
-                            "stream_status",
-                            {"status": str(status)},
-                            hypothesis_id="H10",
-                        )
                         return
                     with self._lock:
                         if not self._running or self._paused:
@@ -327,20 +214,6 @@ class OpenWakeWordEngine:
                         pcm_buffer = pcm_buffer[frame_size:]
                         predictions = model.predict(pcm)
                         diag_counter += 1
-                        if diag_counter == 1:
-                            _agent_debug_log(
-                                "wake_word.py:audio_callback",
-                                "first_frames",
-                                {
-                                    "host_sample_rate": host_sample_rate,
-                                    "oww_sample_rate": oww_sample_rate,
-                                    "rms": float(
-                                        numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2))
-                                    ),
-                                },
-                                hypothesis_id="H1",
-                                run_id="post-fix",
-                            )
                         if diag_counter % 40 == 0 and predictions:
                             rms = float(numpy.sqrt(numpy.mean(pcm.astype(numpy.float32) ** 2)))
                             top_label = max(predictions, key=predictions.get)
@@ -350,17 +223,6 @@ class OpenWakeWordEngine:
                                 rms,
                                 top_score,
                                 top_label,
-                            )
-                            _agent_debug_log(
-                                "wake_word.py:audio_callback",
-                                "periodic_scores",
-                                {
-                                    "rms": rms,
-                                    "top_label": top_label,
-                                    "top_score": top_score,
-                                    "min_confidence": cfg.min_confidence,
-                                },
-                                hypothesis_id="H11",
                             )
                         if not predictions:
                             continue
@@ -380,16 +242,6 @@ class OpenWakeWordEngine:
                                 float(score),
                                 phrase,
                             )
-                            _agent_debug_log(
-                                "wake_word.py:audio_callback",
-                                "wake_fired",
-                                {
-                                    "label": label,
-                                    "score": float(score),
-                                    "phrase": phrase,
-                                },
-                                hypothesis_id="H12",
-                            )
                             cb(
                                 WakeEvent(
                                     phrase=phrase,
@@ -399,19 +251,6 @@ class OpenWakeWordEngine:
                                 )
                             )
 
-                _agent_debug_log(
-                    "wake_word.py:_listen_loop",
-                    "opening_input_stream",
-                    {
-                        "samplerate": host_sample_rate,
-                        "device": mic_index,
-                        "channels": 1,
-                        "blocksize": host_blocksize,
-                        "oww_sample_rate": oww_sample_rate,
-                    },
-                    hypothesis_id="H5",
-                    run_id="post-fix",
-                )
                 stream = sd.InputStream(
                     samplerate=host_sample_rate,
                     channels=1,
@@ -419,13 +258,6 @@ class OpenWakeWordEngine:
                     blocksize=host_blocksize,
                     device=mic_index,
                     callback=audio_callback,
-                )
-                _agent_debug_log(
-                    "wake_word.py:_listen_loop",
-                    "input_stream_opened",
-                    {"active": stream.active},
-                    hypothesis_id="H1",
-                    run_id="post-fix",
                 )
                 with stream:
                     while not self._stop_event.is_set():
@@ -435,20 +267,7 @@ class OpenWakeWordEngine:
                             if not self._running:
                                 break
                         self._stop_event.wait(0.05)
-                _agent_debug_log(
-                    "wake_word.py:_listen_loop",
-                    "input_stream_closed",
-                    {"mic_released": self._mic_released.is_set()},
-                    hypothesis_id="H20",
-                    run_id="post-fix",
-                )
-        except Exception as exc:
-            _agent_debug_log(
-                "wake_word.py:_listen_loop",
-                "listener_crashed",
-                {"error_type": type(exc).__name__, "error": str(exc)},
-                hypothesis_id="H13",
-            )
+        except Exception:
             logger.exception("openWakeWord listener thread failed")
             raise
 

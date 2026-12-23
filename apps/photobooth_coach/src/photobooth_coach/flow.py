@@ -345,9 +345,37 @@ class PhotoBoothCoachFlow(AppLifecycle):
     def _await_ready_after_poses(self, ctx: AppContext) -> None:
         sm = ctx.state_machine
         self._transition(sm, PhotoBoothState.AWAITING_READY.value)
+        from pi5_core._agent_debug_log import agent_debug_log
+
+        agent_debug_log(
+            location="flow.py:_await_ready_after_poses",
+            message="entered_awaiting_ready",
+            data={"listen_timeout_s": self._listen_timeout_seconds},
+            hypothesis_id="H4",
+        )
+        loop_idx = 0
         while True:
+            loop_idx += 1
+            agent_debug_log(
+                location="flow.py:_await_ready_after_poses",
+                message="listen_start",
+                data={"loop_idx": loop_idx},
+                hypothesis_id="H2",
+            )
             result = self._listen(ctx)
             intent = _intent_from_result(result)
+            agent_debug_log(
+                location="flow.py:_await_ready_after_poses",
+                message="listen_result",
+                data={
+                    "loop_idx": loop_idx,
+                    "timed_out": result.timed_out,
+                    "has_response": result.has_response,
+                    "text": (result.text or "")[:120],
+                    "intent": intent,
+                },
+                hypothesis_id="H1",
+            )
             if intent == "more_time":
                 self._speak(ctx, MORE_TIME_ACK_TEXT)
                 self._speak(ctx, READY_PROMPT_TEXT)
@@ -359,6 +387,12 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 break
             if intent == "no":
                 break
+        agent_debug_log(
+            location="flow.py:_await_ready_after_poses",
+            message="exited_awaiting_ready",
+            data={"loop_idx": loop_idx, "final_state": sm.current_state},
+            hypothesis_id="H4",
+        )
 
     def _run_x_mark_capture(self, ctx: AppContext) -> bool:
         sm = ctx.state_machine

@@ -286,36 +286,6 @@ class SingleAppRunner:
             lifecycle.start(ctx)
             lifecycle_started = True
 
-            # #region agent log
-            try:
-                import json
-                import time
-                from pathlib import Path
-
-                _root = Path(__file__).resolve()
-                for _ in range(12):
-                    if (_root / "pyproject.toml").is_file():
-                        break
-                    if _root.parent == _root:
-                        break
-                    _root = _root.parent
-                _log_path = _root / ".cursor" / "debug-2568c5.log"
-                _payload = {
-                    "sessionId": "2568c5",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "runner.py:run",
-                    "message": "lifecycle_started_waiting_for_wake",
-                    "data": {"app_name": ctx.app_name},
-                    "hypothesisId": "H5",
-                    "runId": "pre-fix",
-                }
-                _log_path.parent.mkdir(parents=True, exist_ok=True)
-                with _log_path.open("a", encoding="utf-8") as _handle:
-                    _handle.write(json.dumps(_payload) + "\n")
-            except OSError:
-                pass
-            # #endregion
-
             while not self._stop_event.wait(timeout=self._poll_interval_seconds):
                 pass
 

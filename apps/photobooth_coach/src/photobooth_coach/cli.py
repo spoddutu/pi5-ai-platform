@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import time
 import uuid
@@ -56,41 +55,6 @@ _PI5_WAKE_INSTALL_HINT = (
 )
 
 
-def _agent_debug_log(
-    location: str,
-    message: str,
-    data: dict[str, object],
-    *,
-    hypothesis_id: str,
-    run_id: str = "pre-fix",
-) -> None:
-    # #region agent log
-    root = Path(__file__).resolve()
-    for _ in range(10):
-        if (root / "pyproject.toml").is_file():
-            break
-        if root.parent == root:
-            return
-        root = root.parent
-    log_path = root / ".cursor" / "debug-2568c5.log"
-    payload = {
-        "sessionId": "2568c5",
-        "timestamp": int(time.time() * 1000),
-        "location": location,
-        "message": message,
-        "data": data,
-        "hypothesisId": hypothesis_id,
-        "runId": run_id,
-    }
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
-    except OSError:
-        pass
-    # #endregion
-
-
 def _preflight_pi5_wake_deps() -> str | None:
     import importlib.util
 
@@ -103,19 +67,7 @@ def _preflight_pi5_wake_deps() -> str | None:
         if importlib.util.find_spec("tflite_runtime") is None:
             require_module("onnxruntime", install_hint=_PI5_WAKE_INSTALL_HINT)
     except HwDependencyError as exc:
-        _agent_debug_log(
-            "cli.py:_preflight_pi5_wake_deps",
-            "preflight_failed",
-            {"error": str(exc)},
-            hypothesis_id="H8",
-        )
         return str(exc)
-    _agent_debug_log(
-        "cli.py:_preflight_pi5_wake_deps",
-        "preflight_ok",
-        {},
-        hypothesis_id="H8",
-    )
     return None
 
 
@@ -540,32 +492,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         lifecycle = PhotoBoothCoachFlow(analyzer, **flow_kwargs)
 
-    _agent_debug_log(
-        "cli.py:main",
-        "startup_config",
-        {
-            "hardware": args.hardware,
-            "interactive": args.interactive,
-            "scripted_wake": args.scripted_wake,
-            "wake_phrase": args.wake_phrase,
-            "pose_catalog_loaded": catalog is not None,
-            "wake_engine": type(wake_word).__name__,
-        },
-        hypothesis_id="H2",
-    )
-
     if (
         args.hardware == "pi5"
         and not args.interactive
         and type(wake_word).__name__ == "OpenWakeWordEngine"
     ):
         dep_error = _preflight_pi5_wake_deps()
-        _agent_debug_log(
-            "cli.py:main",
-            "pi5_wake_preflight",
-            {"ok": dep_error is None, "error": dep_error or ""},
-            hypothesis_id="H1",
-        )
         if dep_error is not None:
             logging.error("%s", dep_error)
             gallery_server.stop()
