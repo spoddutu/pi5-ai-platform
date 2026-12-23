@@ -261,7 +261,11 @@ class PhotoBoothCoachFlow(AppLifecycle):
                 )
                 return
 
-            self._run_wake_cycle(ctx, wake)
+            try:
+                self._run_wake_cycle(ctx, wake)
+            except CoreError as exc:
+                logger.error("Wake cycle failed: %s", exc)
+                self._transition(ctx.state_machine, PhotoBoothState.IDLE.value)
         finally:
             self._flow_lock.release()
 
