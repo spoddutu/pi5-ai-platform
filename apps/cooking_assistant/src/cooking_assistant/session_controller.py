@@ -58,6 +58,10 @@ class HeyChefSessionHost(Protocol):
 
     def turn_count(self, ctx: AppContext) -> int: ...
 
+    def route_voice_utterance(self, ctx: AppContext, utterance: str) -> bool:
+        """Return True when utterance was handled as a UI command (not LLM chat)."""
+        ...
+
 
 def intent_from_listen_result(result: SpeechListenResult) -> str | None:
     if result.timed_out:
@@ -201,6 +205,10 @@ class HeyChefSessionController:
 
             user_text = (speech.text or intent or "").strip()
             if not user_text:
+                continue
+
+            if host.route_voice_utterance(ctx, user_text):
+                self._refresh_idle_deadline()
                 continue
 
             host.transition(ctx.state_machine, CookingAssistantState.THINKING.value)

@@ -225,6 +225,33 @@ html, body {
   margin-bottom: 12px;
 }
 
+.dimension-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.chip-axis-label {
+  min-height: var(--min-touch);
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  color: var(--muted);
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+}
+
+.empty-hint {
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1.4;
+  margin: 8px 0 16px;
+}
+
 .section-title {
   margin: 14px 0 8px;
   font-size: 20px;

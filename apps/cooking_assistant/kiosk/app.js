@@ -131,6 +131,24 @@ function renderHub(payload) {
 
 function renderDiscovery(payload) {
   viewEl.replaceChildren();
+  // #region agent log
+  fetch("http://127.0.0.1:7852/ingest/c534007e-939c-4788-a391-a2612731160f", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "a61b35" },
+    body: JSON.stringify({
+      sessionId: "a61b35",
+      location: "kiosk/app.js:renderDiscovery",
+      message: "render discovery",
+      hypothesisId: "H4",
+      data: {
+        sectionCount: (payload.sections || []).length,
+        chipCount: (payload.dimension_chips || []).length,
+        emptyCatalog: !!payload.empty_catalog,
+      },
+      timestamp: Date.now(),
+    }),
+  }).catch(() => {});
+  // #endregion
   const toolbar = el("div", "discovery-toolbar");
   (payload.pivot?.options || []).forEach((opt) => {
     const selected = opt.id === payload.pivot?.value;
@@ -149,6 +167,39 @@ function renderDiscovery(payload) {
     );
   });
   viewEl.appendChild(toolbar);
+
+  const chips = payload.dimension_chips || [];
+  if (chips.length) {
+    const chipRow = el("div", "dimension-chips");
+    const axis =
+      payload.dimension_axis === "category" ? "Categories" : "Cuisines";
+    chipRow.appendChild(el("span", "chip-axis-label", axis));
+    chips.forEach((chip) => {
+      chipRow.appendChild(
+        button(chip.label, `pill-btn${chip.selected ? " active" : ""}`, () =>
+          cmd(chip.command || "discovery_select", { dimension: chip.id })
+        )
+      );
+    });
+    if (payload.dimension_filter) {
+      chipRow.appendChild(
+        button("All", "pill-btn", () =>
+          cmd(payload.dimension_clear_command || "discovery_select", { clear: true })
+        )
+      );
+    }
+    viewEl.appendChild(chipRow);
+  }
+
+  if (payload.empty_catalog) {
+    viewEl.appendChild(
+      el(
+        "p",
+        "empty-hint",
+        "No recipes in the library yet. Import a recipe or run migrate to load the demo catalog."
+      )
+    );
+  }
 
   (payload.sections || []).forEach((section) => {
     viewEl.appendChild(el("h3", "section-title", section.label));

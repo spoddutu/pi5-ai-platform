@@ -6,7 +6,7 @@ import time
 from typing import Any, Callable
 
 from pi5_core.audio.coordinator import AudioCoordinator
-from pi5_core.runtime.bus import BusEvent, TOPIC_COMMAND
+from pi5_core.runtime.bus import BusEvent, InMemoryEventBus as InMemoryBus, TOPIC_COMMAND
 from pi5_core.runtime.runner import AppContext, AppLifecycle
 from pi5_core.state.store import SessionRecord
 
@@ -14,7 +14,11 @@ from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.config import CookingAssistantConfig, SessionConfig
 from cooking_assistant.catalog_service import PivotMode, SortMode
 from cooking_assistant.display.active_cook import build_active_cook_payload
-from cooking_assistant.display.discovery import build_discovery_payload
+from cooking_assistant.debug_agent_log import agent_debug_log
+from cooking_assistant.display.discovery import (
+    build_discovery_payload,
+    discovery_voice_action_for_utterance,
+)
 from cooking_assistant.display.export_drawer import (
     build_export_completion_toast,
     build_export_drawer_payload,
@@ -53,6 +57,7 @@ from cooking_assistant.topics import (
     RECIPE_EXPORT_FAILED,
     RECIPE_EXPORT_REQUESTED,
     UI_CMD_DISCOVERY_PIVOT,
+    UI_CMD_DISCOVERY_SELECT,
     UI_CMD_DISCOVERY_SORT,
     UI_CMD_EXPORT_PDF,
     UI_CMD_IMPORT_RECIPE,
@@ -102,6 +107,7 @@ class CookingAssistantFlow(AppLifecycle):
         self._discovery_pivot: str = PivotMode.CUISINE_TO_CATEGORY.value
         self._discovery_sort: str = SortMode.POPULARITY.value
         self._discovery_view_mode: str = "browse"
+        self._discovery_primary_filter: str | None = None
         self._active_recipe_id: int | None = None
         self._active_step_index: int = 0
         self._session_timers: list[dict[str, Any]] = []
@@ -187,22 +193,30 @@ class CookingAssistantFlow(AppLifecycle):
             self._app_db.close()
 
     def _handle_command_bus_event(self, ctx: AppContext, event: BusEvent) -> None:
+        payload = _command_payload(event)
         intent = _command_intent(event)
+        utterance = payload.get("utterance") or payload.get("text")
+        if isinstance(utterance, str) and utterance.strip():
+            if self.route_voice_utterance(ctx, utterance):
+                return
         if intent is None:
-            voice_intent = _voice_intent_from_payload(_command_payload(event), ctx)
+            voice_intent = _voice_intent_from_payload(payload, ctx)
             if voice_intent is not None:
                 intent = voice_intent
-                payload = _command_payload(event)
             else:
                 return
-        else:
-            payload = _command_payload(event)
         if intent == "voice":
             mapped = _voice_intent_from_payload(payload, ctx)
             if mapped is None:
                 return
             intent = mapped
         if intent == UI_CMD_NAV_BROWSE:
+            agent_debug_log(
+                location="flow.py:_handle_command_bus_event",
+                message="nav_browse received",
+                hypothesis_id="H3",
+                data={"intent": intent},
+            )
             self._discovery_view_mode = "browse"
             self.show_discovery(ctx)
             return
@@ -231,6 +245,15 @@ class CookingAssistantFlow(AppLifecycle):
             sort = payload.get("sort")
             if sort:
                 self._discovery_sort = str(sort)
+            self.show_discovery(ctx)
+            return
+        if intent == UI_CMD_DISCOVERY_SELECT:
+            if payload.get("clear") in (True, "true", 1, "1"):
+                self._discovery_primary_filter = None
+            else:
+                dimension = payload.get("dimension")
+                if isinstance(dimension, str) and dimension.strip():
+                    self._discovery_primary_filter = dimension.strip()
             self.show_discovery(ctx)
             return
         if intent == UI_CMD_RECIPE_PICK:
@@ -317,6 +340,12 @@ class CookingAssistantFlow(AppLifecycle):
     ) -> None:
         conn = self._meal_plan_connection()
         if conn is None:
+            agent_debug_log(
+                location="flow.py:show_discovery",
+                message="discovery skipped: no database",
+                hypothesis_id="H1",
+                data={},
+            )
             logger.warning("discovery requested without app database")
             return
         mode = view_mode or self._discovery_view_mode
@@ -335,11 +364,56 @@ class CookingAssistantFlow(AppLifecycle):
                 state=CookingAssistantState.DISCOVERY_NAV.value,
                 pivot=self._discovery_pivot,
                 sort=self._discovery_sort,
+                primary_filter=self._discovery_primary_filter,
                 healthy_sort_active=healthy_sort_active,
                 view_mode=mode,
                 session_active=session_active,
             ),
         )
+
+    def route_voice_utterance(self, ctx: AppContext, utterance: str) -> bool:
+        """Map spoken browse/cuisine/category phrases to UI commands (spec §3 parity)."""
+        screen = self._current_screen(ctx) or "session_hub"
+        labels: list[str] = []
+        conn = self._meal_plan_connection()
+        if conn is not None:
+            from cooking_assistant.catalog_service import browse_grouped
+
+            grouped = browse_grouped(
+                conn,
+                pivot=PivotMode(self._discovery_pivot),
+                sort=SortMode(self._discovery_sort),
+            )
+            labels = sorted(grouped.keys(), key=lambda s: s.lower())
+
+        action = discovery_voice_action_for_utterance(
+            utterance,
+            dimension_labels=labels if labels else None,
+        )
+        if action is None:
+            agent_debug_log(
+                location="flow.py:route_voice_utterance",
+                message="voice not mapped to UI command",
+                hypothesis_id="H5",
+                data={"screen": screen, "utterance_len": len(utterance)},
+            )
+            return False
+        intent, fields = action
+        agent_debug_log(
+            location="flow.py:route_voice_utterance",
+            message="voice mapped to UI command",
+            hypothesis_id="H5",
+            data={"screen": screen, "intent": intent, "fields": fields},
+        )
+        bus = ctx.bus
+        if intent == UI_CMD_DISCOVERY_SELECT and screen != "discovery":
+            publish_ui_intent(ctx, UI_CMD_NAV_BROWSE)
+            if isinstance(bus, InMemoryBus):
+                bus.drain()
+        publish_ui_intent(ctx, intent, **fields)
+        if isinstance(bus, InMemoryBus):
+            bus.drain()
+        return True
 
     def show_active_cook(self, ctx: AppContext, recipe_id: int) -> None:
         conn = self._meal_plan_connection()
@@ -781,6 +855,9 @@ def _voice_intent_from_payload(payload: dict[str, Any], ctx: AppContext) -> str 
         return planner_voice_command_for_utterance(utterance)
     if screen == "export_drawer":
         return export_drawer_voice_command_for_utterance(utterance)
+    action = discovery_voice_action_for_utterance(utterance)
+    if action is not None:
+        return action[0]
     return None
 
 

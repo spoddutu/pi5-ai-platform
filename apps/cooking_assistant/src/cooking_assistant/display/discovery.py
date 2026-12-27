@@ -5,15 +5,17 @@ Touch and kiosk POST the same ``TOPIC_COMMAND`` intents as voice via ``publish_u
 - ``nav_browse`` / ``nav_healthy`` / ``nav_instant`` / ``nav_saved`` — open discovery modes
 - ``discovery_pivot`` — ``pivot``: ``cuisine_to_category`` | ``category_to_cuisine``
 - ``discovery_sort`` — ``sort``: ``popularity`` | ``alphabetical`` | ``prep_time_asc``
+- ``discovery_select`` — ``dimension`` (cuisine or category label) or ``clear``: true
 - ``recipe_pick`` — ``recipe_id`` to start active cook stub
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from cooking_assistant.catalog_service import (
+    CATEGORIES,
     CatalogRecipeCard,
     PivotMode,
     SortMode,
@@ -21,6 +23,7 @@ from cooking_assistant.catalog_service import (
     list_catalog,
     list_instant,
 )
+from cooking_assistant.debug_agent_log import agent_debug_log
 from cooking_assistant.display.chrome import (
     bottom_dock,
     build_top_bar,
@@ -29,7 +32,11 @@ from cooking_assistant.display.chrome import (
 )
 from cooking_assistant.topics import (
     UI_CMD_DISCOVERY_PIVOT,
+    UI_CMD_DISCOVERY_SELECT,
     UI_CMD_DISCOVERY_SORT,
+    UI_CMD_NAV_BROWSE,
+    UI_CMD_NAV_HEALTHY,
+    UI_CMD_NAV_INSTANT,
     UI_CMD_RECIPE_PICK,
 )
 
@@ -57,6 +64,42 @@ def _card_dict(card: CatalogRecipeCard) -> dict[str, Any]:
         "popularity_score": card.popularity_score,
         "pick_command": UI_CMD_RECIPE_PICK,
     }
+
+
+_DISCOVERY_VOICE_NAV: dict[str, str] = {
+    "browse": UI_CMD_NAV_BROWSE,
+    "browse recipes": UI_CMD_NAV_BROWSE,
+    "show cuisines": UI_CMD_NAV_BROWSE,
+    "show categories": UI_CMD_NAV_BROWSE,
+    "open browse": UI_CMD_NAV_BROWSE,
+    "healthy": UI_CMD_NAV_HEALTHY,
+    "healthy section": UI_CMD_NAV_HEALTHY,
+    "instant": UI_CMD_NAV_INSTANT,
+    "no cook": UI_CMD_NAV_INSTANT,
+}
+
+
+def discovery_voice_action_for_utterance(
+    text: str,
+    *,
+    dimension_labels: Sequence[str] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Map spoken browse phrases to coordinator intents (discovery / hub)."""
+    normalized = " ".join(text.strip().lower().split())
+    if not normalized:
+        return None
+    direct = _DISCOVERY_VOICE_NAV.get(normalized)
+    if direct is not None:
+        return direct, {}
+    for label in dimension_labels or ():
+        if label and label.lower() in normalized:
+            return UI_CMD_DISCOVERY_SELECT, {"dimension": label}
+    for category in CATEGORIES:
+        if category.lower() in normalized:
+            return UI_CMD_DISCOVERY_SELECT, {"dimension": category}
+    if "clear filter" in normalized or normalized in {"all cuisines", "all categories"}:
+        return UI_CMD_DISCOVERY_SELECT, {"clear": True}
+    return None
 
 
 def _serialize_groups(
@@ -114,6 +157,7 @@ def build_discovery_payload(
     sort: SortMode | str = SortMode.POPULARITY,
     cuisine: str | None = None,
     category: str | None = None,
+    primary_filter: str | None = None,
     healthy_sort_active: bool = False,
     view_mode: str = "browse",
     session_active: bool = False,
@@ -122,6 +166,9 @@ def build_discovery_payload(
     pivot_mode = PivotMode(str(pivot))
     sort_mode = SortMode(str(sort))
     profile_label = profile_name if profile_name is not None else _default_profile_name(conn)
+
+    dimension_axis: str | None = None
+    dimension_chips: list[dict[str, Any]] = []
 
     if view_mode == "instant":
         cards = list_instant(conn, sort=sort_mode)
@@ -160,8 +207,41 @@ def build_discovery_payload(
             category=category,
             healthy_sort_active=healthy_sort_active,
         )
+        all_primary_labels = sorted(grouped.keys(), key=lambda s: s.lower())
+        if primary_filter:
+            grouped = {k: v for k, v in grouped.items() if k == primary_filter}
         sections = _serialize_groups(grouped)
         filters_active = ["healthy"] if healthy_sort_active else []
+        dimension_axis = (
+            "cuisine"
+            if pivot_mode == PivotMode.CUISINE_TO_CATEGORY
+            else "category"
+        )
+        dimension_chips = [
+            {
+                "id": label,
+                "label": label,
+                "selected": label == primary_filter,
+                "command": UI_CMD_DISCOVERY_SELECT,
+            }
+            for label in all_primary_labels
+        ]
+
+    recipe_count_row = conn.execute("SELECT COUNT(*) AS n FROM recipes").fetchone()
+    recipe_count = int(recipe_count_row["n"]) if recipe_count_row else 0
+
+    agent_debug_log(
+        location="discovery.py:build_discovery_payload",
+        message="discovery payload built",
+        hypothesis_id="H2",
+        data={
+            "view_mode": view_mode,
+            "recipe_count": recipe_count,
+            "section_count": len(sections),
+            "chip_count": len(dimension_chips),
+            "primary_filter": primary_filter,
+        },
+    )
 
     flat_preview = list_catalog(
         conn,
@@ -187,7 +267,12 @@ def build_discovery_payload(
         },
         "healthy_filter_active": healthy_sort_active,
         "filter_chips": filters_active,
+        "dimension_axis": dimension_axis,
+        "dimension_filter": primary_filter,
+        "dimension_chips": dimension_chips,
+        "dimension_clear_command": UI_CMD_DISCOVERY_SELECT,
         "sections": sections,
+        "empty_catalog": recipe_count == 0,
         "preview_recipes": [_card_dict(c) for c in flat_preview],
         "top_bar": build_top_bar(state=state, profile_name=profile_label),
         "nav_tabs": nav_tabs(),

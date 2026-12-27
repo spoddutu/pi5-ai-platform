@@ -329,7 +329,15 @@ def main(argv: list[str] | None = None) -> int:
         assert kiosk_store is not None
 
         def _on_kiosk_command(body: dict[str, object]) -> None:
+            from cooking_assistant.debug_agent_log import agent_debug_log
+
             intent_raw = body.get("intent") or body.get("command") or body.get("name")
+            agent_debug_log(
+                location="cli.py:_on_kiosk_command",
+                message="kiosk command",
+                hypothesis_id="H3",
+                data={"intent": intent_raw},
+            )
             if not isinstance(intent_raw, str) or not intent_raw.strip():
                 return
             fields = {
