@@ -3,6 +3,12 @@ session:
   listen_timeout_seconds: 8.0
   audio_cooldown_seconds: 0.25
 
+ingestion:
+  user_agent: "pi5-cooking-assistant/1.0 (+https://github.com/local/pi5-ai-platform)"
+  timeout_seconds: 30
+  rate_limit_seconds: 1.0
+  respect_robots_txt: true
+
 pdf_sharing:
   default_template: compact_card      # compact_card | step_guide
   paper_size: letter                  # letter | a4

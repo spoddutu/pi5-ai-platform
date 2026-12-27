@@ -26,6 +26,11 @@ pi = [
 # Pi 5 photobooth hardware stack (Picamera2 itself comes from apt / system site-packages).
 # openwakeword is NOT listed here: on Linux it pins tflite-runtime, which has no wheels for
 # Python 3.12+. Install it after [pi5] via scripts/install_pi5_extras.sh (pip --no-deps + ONNX).
+cooking-ingest = [
+    "requests>=2,<3",
+    "beautifulsoup4>=4.12,<5",
+    "youtube-transcript-api>=0.6,<1",
+]
 pi5 = [
     "numpy>=1.26",
     "pillow>=10.0",

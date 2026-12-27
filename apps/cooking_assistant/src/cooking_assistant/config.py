@@ -79,8 +79,19 @@ class PdfSharingConfig:
 
 
 @dataclass(frozen=True)
+class IngestionConfig:
+    user_agent: str = (
+        "pi5-cooking-assistant/1.0 (+https://github.com/local/pi5-ai-platform)"
+    )
+    timeout_seconds: float = 30.0
+    rate_limit_seconds: float = 1.0
+    respect_robots_txt: bool = True
+
+
+@dataclass(frozen=True)
 class CookingAssistantConfig:
     session: SessionConfig = field(default_factory=SessionConfig)
+    ingestion: IngestionConfig = field(default_factory=IngestionConfig)
     pdf_sharing: PdfSharingConfig = field(default_factory=PdfSharingConfig)
 
     @staticmethod
@@ -232,6 +243,28 @@ def _load_yaml_mapping_minimal(text: str) -> dict[str, Any]:
     return root
 
 
+def _parse_ingestion(data: Any) -> IngestionConfig:
+    defaults = IngestionConfig()
+    if data is None:
+        return defaults
+    mapping = _expect_mapping(data, context="ingestion")
+    return IngestionConfig(
+        user_agent=str(mapping.get("user_agent", defaults.user_agent)),
+        timeout_seconds=_parse_float(
+            mapping.get("timeout_seconds", defaults.timeout_seconds),
+            field_name="ingestion.timeout_seconds",
+        ),
+        rate_limit_seconds=_parse_float(
+            mapping.get("rate_limit_seconds", defaults.rate_limit_seconds),
+            field_name="ingestion.rate_limit_seconds",
+        ),
+        respect_robots_txt=_parse_bool(
+            mapping.get("respect_robots_txt", defaults.respect_robots_txt),
+            field_name="ingestion.respect_robots_txt",
+        ),
+    )
+
+
 def _parse_session(data: Any) -> SessionConfig:
     if data is None:
         return SessionConfig()
@@ -378,6 +411,7 @@ def load_cooking_assistant_config(path: Path | None = None) -> CookingAssistantC
     root = _expect_mapping(raw, context="root")
     return CookingAssistantConfig(
         session=_parse_session(root.get("session")),
+        ingestion=_parse_ingestion(root.get("ingestion")),
         pdf_sharing=_parse_pdf_sharing(root.get("pdf_sharing")),
     )
 

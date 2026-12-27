@@ -52,6 +52,14 @@ class NutritionCard:
     disclaimer: str = NON_MEDICAL_DISCLAIMER
 
 
+def is_healthy_eligible(recipe: Recipe | None) -> bool:
+    """True when the recipe carries at least one spec §3 healthy preset tag."""
+    if recipe is None:
+        return False
+    tags = {t.strip().lower() for t in recipe.health_tags}
+    return bool(tags & HEALTH_FILTER_PRESETS)
+
+
 def _recipe_matches_health_filters(recipe: Recipe, filters: Sequence[str]) -> bool:
     if not filters:
         return True
