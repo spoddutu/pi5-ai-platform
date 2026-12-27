@@ -98,6 +98,7 @@ class Recipe:
     category: str | None = None
     prep_minutes: int | None = None
     requires_cooking: bool = True
+    equipment_tags: tuple[str, ...] = ()
     variant_of_recipe_id: int | None = None
     health_tags: tuple[str, ...] = ()
     nutrition_est: NutritionEstimate | None = None
@@ -107,6 +108,9 @@ class Recipe:
     steps: tuple[RecipeStep, ...] = ()
     created_at: str | None = None
     updated_at: str | None = None
+
+    def equipment_tags_json(self) -> str:
+        return dumps_json(list(self.equipment_tags))
 
     def health_tags_json(self) -> str:
         return dumps_json(list(self.health_tags))
@@ -132,6 +136,12 @@ class Recipe:
             else None
         )
         tags = loads_json_list(row["health_tags_json"])
+        equipment_key = "equipment_tags_json"
+        equipment = (
+            loads_json_list(row[equipment_key])
+            if equipment_key in row.keys()
+            else []
+        )
         return Recipe(
             id=int(row["id"]),
             title=str(row["title"]),
@@ -140,6 +150,7 @@ class Recipe:
             category=row["category"],
             prep_minutes=row["prep_minutes"],
             requires_cooking=bool(row["requires_cooking"]),
+            equipment_tags=tuple(str(t) for t in equipment),
             variant_of_recipe_id=row["variant_of_recipe_id"],
             health_tags=tuple(str(t) for t in tags),
             nutrition_est=nutrition,

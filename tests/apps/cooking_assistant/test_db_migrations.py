@@ -21,7 +21,7 @@ def test_migrate_empty_db_creates_schema() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "test.sqlite"
         applied = migrate(db_path=db_path)
-        assert applied == ["initial_schema"]
+        assert applied == ["initial_schema", "002_recipe_equipment_tags"]
 
         conn = connect(db_path)
         try:
