@@ -25,6 +25,7 @@ def test_migrate_empty_db_creates_schema() -> None:
             "initial_schema",
             "002_recipe_equipment_tags",
             "003_recipe_ingestion_cache",
+            "004_user_preferences",
         ]
 
         conn = connect(db_path)
@@ -32,6 +33,8 @@ def test_migrate_empty_db_creates_schema() -> None:
             tables = _table_names(conn)
             expected = {
                 "schema_migrations",
+                "cuisines",
+                "cooker_profile_cuisines",
                 "recipes",
                 "recipe_ingredients",
                 "cooker_profiles",

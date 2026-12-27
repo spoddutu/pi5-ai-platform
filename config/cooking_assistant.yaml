@@ -1,3 +1,19 @@
+user_preferences:
+  default_conversation_language: en
+  conversation_languages:
+    - code: en
+      label_english: English
+      piper_model_env: PI5_PIPER_MODEL
+    - code: es
+      label_english: Spanish
+      piper_model: ~/.local/share/piper/es_ES-sharvard-medium.onnx
+    - code: hi
+      label_english: Hindi
+      piper_model: ~/.local/share/piper/hi_IN-medium.onnx
+    - code: te
+      label_english: Telugu
+      piper_model: ~/.local/share/piper/te_IN-medium.onnx
+
 session:
   idle_timeout_seconds: 120
   listen_timeout_seconds: 8.0

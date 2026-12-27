@@ -104,10 +104,18 @@ class HeyChefSessionController:
         self._monotonic = monotonic_fn or time.monotonic
         self._session_active = False
         self._idle_deadline: float | None = None
+        self._conversation_language: str = "en"
 
     @property
     def session_active(self) -> bool:
         return self._session_active
+
+    @property
+    def conversation_language(self) -> str:
+        return self._conversation_language
+
+    def set_conversation_language(self, code: str) -> None:
+        self._conversation_language = (code or "en").strip().lower() or "en"
 
     def run(self, ctx: AppContext, host: HeyChefSessionHost) -> None:
         """Start Hey Chef from SESSION_IDLE / DISCOVERY_NAV; returns when session ends."""
@@ -213,7 +221,10 @@ class HeyChefSessionController:
 
             host.transition(ctx.state_machine, CookingAssistantState.THINKING.value)
             host.show_state(ctx)
-            reply = self._reasoner.respond(user_text)
+            reply = self._reasoner.respond(
+                user_text,
+                conversation_language=self._conversation_language,
+            )
             turn_count = host.turn_count(ctx) + 1
             host.set_session_field(
                 ctx,

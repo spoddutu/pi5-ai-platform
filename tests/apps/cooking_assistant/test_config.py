@@ -8,6 +8,13 @@ from cooking_assistant.config import export_channel_allowed, load_cooking_assist
 def test_load_repo_cooking_assistant_yaml() -> None:
     root = Path(__file__).resolve().parents[3]
     config = load_cooking_assistant_config(root / "config" / "cooking_assistant.yaml")
+    assert config.user_preferences.default_conversation_language == "en"
+    assert {entry.code for entry in config.user_preferences.conversation_languages} >= {
+        "en",
+        "es",
+        "hi",
+        "te",
+    }
     assert config.session.idle_timeout_seconds == 120.0
     assert config.ingestion.rate_limit_seconds == 1.0
     assert config.ingestion.respect_robots_txt is True

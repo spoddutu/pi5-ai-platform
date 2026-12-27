@@ -65,6 +65,17 @@ def _run_sql_script(conn: sqlite3.Connection, sql: str) -> None:
     conn.executescript(sql)
 
 
+def _maybe_seed_cuisines(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT COUNT(*) AS n FROM cuisines").fetchone()
+    if row is None or int(row["n"]) > 0:
+        return False
+    seed_path = _app_root() / "db" / "cuisines_seed.sql"
+    if not seed_path.is_file():
+        return False
+    _run_sql_script(conn, seed_path.read_text(encoding="utf-8"))
+    return True
+
+
 def _maybe_seed_demo_catalog(conn: sqlite3.Connection) -> bool:
     """Load demo recipes when the catalog is empty (kiosk browse / voice parity)."""
     row = conn.execute("SELECT COUNT(*) AS n FROM recipes").fetchone()
@@ -134,6 +145,7 @@ def migrate(
                 applied_now.append(name)
                 applied.add(version)
 
+        _maybe_seed_cuisines(conn)
         _maybe_seed_demo_catalog(conn)
         conn.commit()
         return applied_now

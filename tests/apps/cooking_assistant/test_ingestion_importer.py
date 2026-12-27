@@ -57,6 +57,13 @@ def ingestion_db() -> sqlite3.Connection:
         db_path = Path(tmp) / "ingestion.sqlite"
         migrate(db_path=db_path)
         conn = connect(db_path)
+        conn.executescript(
+            """
+            DELETE FROM recipe_ingredients;
+            DELETE FROM recipes;
+            """
+        )
+        conn.commit()
         yield conn
         conn.close()
 

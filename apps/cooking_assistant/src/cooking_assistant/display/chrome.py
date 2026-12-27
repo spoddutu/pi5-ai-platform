@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from cooking_assistant.topics import (
+    UI_CMD_OPEN_SETTINGS,
     UI_CMD_EXPORT_PDF,
     UI_CMD_NAV_10_DAY,
     UI_CMD_NAV_BROWSE,
@@ -39,31 +40,51 @@ def touch_chrome() -> dict[str, Any]:
     return dict(_TOUCH_CHROME)
 
 
-def build_top_bar(*, state: str, profile_name: str | None) -> dict[str, Any]:
+def build_top_bar(
+    *,
+    state: str,
+    profile_name: str | None,
+    show_settings: bool = False,
+) -> dict[str, Any]:
     """Persistent top bar chrome (spec §10.1)."""
     badge = state.upper().replace("_", " ")
     if badge == "SESSION IDLE":
         badge = "IDLE"
-    return {
+    if badge == "USER PREFERENCES":
+        badge = "PREFERENCES"
+    top: dict[str, Any] = {
         "fsm_badge": badge,
         "cooker_profile_label": profile_name or "Default Cook",
         "nav_tabs": nav_tabs(),
     }
+    if show_settings:
+        top["settings"] = {
+            "label": "Settings",
+            "command": UI_CMD_OPEN_SETTINGS,
+            "min_height_px": 56,
+        }
+    return top
 
 
-def bottom_dock(*, session_active: bool = False) -> dict[str, Any]:
+def bottom_dock(
+    *,
+    session_active: bool = False,
+    hide_session_cta: bool = False,
+) -> dict[str, Any]:
     """Persistent bottom dock; Share PDF opens the export drawer (``export_pdf`` + ``phase``)."""
     primary = UI_INTENT_DONE if session_active else UI_INTENT_HEY_CHEF
     primary_label = "Done" if session_active else "Hey Chef"
-    return {
+    dock: dict[str, Any] = {
         "timers_strip": {"expandable": True},
         "share_pdf": {
             "label": "Share PDF",
             "command": UI_CMD_EXPORT_PDF,
             "phase": "drawer",
         },
-        "session_cta": {
+    }
+    if not hide_session_cta:
+        dock["session_cta"] = {
             "label": primary_label,
             "command": primary,
-        },
-    }
+        }
+    return dock

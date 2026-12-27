@@ -22,6 +22,36 @@ def test_invalid_transition_raises() -> None:
     assert exc_info.value.code == CoreErrorCode.INVALID_TRANSITION
 
 
+def test_boot_to_user_preferences_or_idle() -> None:
+    sm = InMemoryFlowStateMachine(
+        APP_NAME,
+        "s1",
+        CookingAssistantState.BOOT.value,
+        cooking_assistant_transition_spec(),
+    )
+    sm.transition(CookingAssistantState.USER_PREFERENCES.value)
+    sm.transition(CookingAssistantState.SESSION_IDLE.value)
+
+    sm_boot_idle = InMemoryFlowStateMachine(
+        APP_NAME,
+        "s2",
+        CookingAssistantState.BOOT.value,
+        cooking_assistant_transition_spec(),
+    )
+    sm_boot_idle.transition(CookingAssistantState.SESSION_IDLE.value)
+
+
+def test_hub_can_open_user_preferences() -> None:
+    sm = InMemoryFlowStateMachine(
+        APP_NAME,
+        "s3",
+        CookingAssistantState.SESSION_IDLE.value,
+        cooking_assistant_transition_spec(),
+    )
+    sm.transition(CookingAssistantState.USER_PREFERENCES.value)
+    sm.transition(CookingAssistantState.SESSION_IDLE.value)
+
+
 def test_hey_chef_path_states_allowed() -> None:
     sm = InMemoryFlowStateMachine(
         APP_NAME,

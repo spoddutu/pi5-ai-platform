@@ -26,6 +26,13 @@ from cooking_assistant.display.export_drawer import (
     export_drawer_voice_command_for_utterance,
 )
 from cooking_assistant.display.hub import build_session_hub_payload
+from cooking_assistant.display.preferences import build_preferences_payload
+from cooking_assistant.preferences_service import (
+    complete_onboarding_skip,
+    is_onboarding_required,
+    load_profile_preferences,
+    save_profile_preferences,
+)
 from cooking_assistant.display.meal_planner import (
     build_grocery_rollup_payload,
     build_meal_planner_payload,
@@ -51,6 +58,7 @@ from cooking_assistant.pdf_exporter import (
     export_recipe_pdf,
 )
 from cooking_assistant.topics import (
+    USER_PREFERENCES_UPDATED,
     MEAL_PLAN_ROLLUP_READY,
     MEAL_PLAN_UPDATED,
     RECIPE_EXPORT_COMPLETED,
@@ -71,6 +79,9 @@ from cooking_assistant.topics import (
     UI_CMD_NAV_HOME,
     UI_CMD_NAV_INSTANT,
     UI_CMD_NAV_SAVED,
+    UI_CMD_OPEN_SETTINGS,
+    UI_CMD_PREFERENCES_SAVE,
+    UI_CMD_PREFERENCES_SKIP,
     UI_CMD_RECIPE_PICK,
     UI_INTENT_DONE,
     UI_INTENT_HEY_CHEF,
@@ -111,6 +122,8 @@ class CookingAssistantFlow(AppLifecycle):
         self._active_recipe_id: int | None = None
         self._active_step_index: int = 0
         self._session_timers: list[dict[str, Any]] = []
+        self._preferences_return_screen: str | None = None
+        self._conversation_language_holder: dict[str, str] = {"code": "en"}
 
     @property
     def session_config(self) -> SessionConfig:
@@ -144,9 +157,18 @@ class CookingAssistantFlow(AppLifecycle):
             self._hey_chef_controller = HeyChefSessionController(
                 self._reasoner,
                 session_config=self._config.session,
-                ports=app_context_session_ports(ctx, self._coordinator),
+                ports=app_context_session_ports(
+                    ctx,
+                    self._coordinator,
+                    conversation_language_holder=self._conversation_language_holder,
+                ),
                 display_command_queue=self._display_command_queue,
                 sleep_fn=self._sleep_fn,
+            )
+        self._refresh_conversation_language_from_db()
+        if self._hey_chef_controller is not None:
+            self._hey_chef_controller.set_conversation_language(
+                self._conversation_language_holder["code"]
             )
         ctx.store.get_or_create(
             ctx.app_name,
@@ -159,8 +181,20 @@ class CookingAssistantFlow(AppLifecycle):
             },
         )
         if ctx.state_machine.current_state == CookingAssistantState.BOOT.value:
-            self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
-        self.show_hub(ctx)
+            conn = self._meal_plan_connection()
+            if conn is not None and is_onboarding_required(conn):
+                self.transition(
+                    ctx.state_machine,
+                    CookingAssistantState.USER_PREFERENCES.value,
+                )
+                self.show_preferences(ctx, mode="onboarding")
+            else:
+                self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
+                self.show_hub(ctx)
+        elif ctx.state_machine.current_state == CookingAssistantState.USER_PREFERENCES.value:
+            self.show_preferences(ctx, mode="onboarding")
+        else:
+            self.show_hub(ctx)
 
         self._on_command_handler = lambda event: self._handle_command_bus_event(ctx, event)
         ctx.bus.subscribe(TOPIC_COMMAND, self._on_command_handler)
@@ -282,7 +316,25 @@ class CookingAssistantFlow(AppLifecycle):
                 return
             self._handle_export_pdf_command(ctx, payload)
             return
+        if intent == UI_CMD_OPEN_SETTINGS:
+            self._preferences_return_screen = self._current_screen(ctx) or "session_hub"
+            if ctx.state_machine.current_state not in {
+                CookingAssistantState.SESSION_IDLE.value,
+                CookingAssistantState.DISCOVERY_NAV.value,
+            }:
+                self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
+            self.show_preferences(ctx, mode="edit")
+            return
+        if intent == UI_CMD_PREFERENCES_SAVE:
+            self._handle_preferences_save(ctx, payload)
+            return
+        if intent == UI_CMD_PREFERENCES_SKIP:
+            self._handle_preferences_skip(ctx, payload)
+            return
         if intent == UI_INTENT_HEY_CHEF:
+            if ctx.state_machine.current_state == CookingAssistantState.USER_PREFERENCES.value:
+                logger.debug("Ignoring hey_chef while user preferences is active")
+                return
             if not self._flow_lock.acquire(blocking=False):
                 logger.debug("Ignoring hey_chef while flow is busy")
                 return
@@ -310,6 +362,105 @@ class CookingAssistantFlow(AppLifecycle):
         previous = state_machine.current_state
         state_machine.transition(target, context=context)
         logger.info("State transition: %s -> %s", previous, target)
+
+    def show_preferences(
+        self,
+        ctx: AppContext,
+        *,
+        mode: str = "onboarding",
+    ) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("preferences requested without app database")
+            self.show_hub(ctx)
+            return
+        if ctx.state_machine.current_state != CookingAssistantState.USER_PREFERENCES.value:
+            self.transition(ctx.state_machine, CookingAssistantState.USER_PREFERENCES.value)
+        pref_mode = "edit" if mode == "edit" else "onboarding"
+        self.set_session_field(ctx, screen="user_preferences", preferences_mode=pref_mode)
+        self._emit_display(
+            ctx,
+            kind="user_preferences",
+            payload=build_preferences_payload(
+                conn,
+                state=CookingAssistantState.USER_PREFERENCES.value,
+                prefs_config=self._config.user_preferences,
+                mode=pref_mode,  # type: ignore[arg-type]
+            ),
+        )
+
+    def _handle_preferences_save(self, ctx: AppContext, payload: dict[str, Any]) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            return
+        try:
+            updated = save_profile_preferences(
+                conn,
+                cuisine_ids=_cuisine_ids_from_payload(payload),
+                conversation_language=str(
+                    payload.get("conversation_language")
+                    or self._config.user_preferences.default_conversation_language
+                ),
+                config=self._config.user_preferences,
+            )
+        except ValueError as exc:
+            logger.warning("preferences save rejected: %s", exc)
+            return
+        self._apply_preferences_updated(ctx, updated)
+
+    def _handle_preferences_skip(self, ctx: AppContext, payload: dict[str, Any]) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            return
+        if not is_onboarding_required(conn):
+            logger.warning("preferences skip ignored after onboarding completed")
+            return
+        language = payload.get("conversation_language")
+        try:
+            updated = complete_onboarding_skip(
+                conn,
+                conversation_language=str(language) if language is not None else None,
+                config=self._config.user_preferences,
+            )
+        except ValueError as exc:
+            logger.warning("preferences skip failed: %s", exc)
+            return
+        self._apply_preferences_updated(ctx, updated)
+
+    def _apply_preferences_updated(self, ctx: AppContext, updated: Any) -> None:
+        self._conversation_language_holder["code"] = updated.conversation_language
+        if self._hey_chef_controller is not None:
+            self._hey_chef_controller.set_conversation_language(updated.conversation_language)
+        self.publish(
+            ctx,
+            USER_PREFERENCES_UPDATED,
+            {
+                "profile_id": updated.profile_id,
+                "conversation_language": updated.conversation_language,
+                "cuisine_ids": list(updated.selected_cuisine_ids),
+                "piper_model_hint": updated.piper_model_hint,
+            },
+        )
+        self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
+        self._return_from_preferences(ctx)
+
+    def _return_from_preferences(self, ctx: AppContext) -> None:
+        screen = self._preferences_return_screen
+        self._preferences_return_screen = None
+        if screen == "discovery":
+            self.show_discovery(ctx)
+        else:
+            self.show_hub(ctx)
+
+    def _refresh_conversation_language_from_db(self) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            return
+        try:
+            prefs = load_profile_preferences(conn)
+        except ValueError:
+            return
+        self._conversation_language_holder["code"] = prefs.conversation_language
 
     def show_hub(self, ctx: AppContext, *, import_prompt: bool = False) -> None:
         if ctx.state_machine.current_state != CookingAssistantState.SESSION_IDLE.value:
@@ -932,6 +1083,19 @@ def _meal_plan_update_fields(payload: dict[str, Any]) -> dict[str, Any]:
     if not fields:
         raise MealPlanError("no meal plan fields to update")
     return fields
+
+
+def _cuisine_ids_from_payload(payload: dict[str, Any]) -> list[int]:
+    raw = payload.get("cuisine_ids")
+    if raw is None:
+        raw = payload.get("selected_cuisine_ids")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [int(part) for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [int(item) for item in raw]
+    return [int(raw)]
 
 
 def publish_ui_intent(ctx: AppContext, intent: str, **fields: Any) -> None:

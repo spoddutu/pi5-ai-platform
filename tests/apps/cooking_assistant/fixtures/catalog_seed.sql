@@ -1,9 +1,21 @@
 -- Catalog / recommendation test seed (spec §3 categories + creators)
 
 INSERT INTO cooker_profiles (
-    id, display_name, spice_level, dietary_flags_json, daily_protein_target_g
+    id,
+    display_name,
+    spice_level,
+    dietary_flags_json,
+    daily_protein_target_g,
+    conversation_language,
+    onboarding_completed_at
 ) VALUES (
-    1, 'Home Cook', 'medium', '["high_protein"]', 90
+    1,
+    'Home Cook',
+    'medium',
+    '["high_protein"]',
+    90,
+    'en',
+    '2020-01-01T00:00:00Z'
 );
 
 INSERT INTO recipes (

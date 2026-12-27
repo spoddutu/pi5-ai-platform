@@ -11,6 +11,7 @@ from cooking_assistant.display.chrome import (
     nav_tabs,
     touch_chrome,
 )
+from cooking_assistant.preferences_service import settings_available
 from cooking_assistant.recommendations import RecommendationShelf, build_recommendation_shelves
 from cooking_assistant.topics import (
     UI_CMD_IMPORT_RECIPE,
@@ -61,11 +62,13 @@ def build_session_hub_payload(
         profile_label = _default_profile_name(conn)
 
     shelves: list[dict[str, Any]] = []
+    show_settings = False
     if conn is not None:
         profile_row = conn.execute(
             "SELECT id FROM cooker_profiles ORDER BY id LIMIT 1"
         ).fetchone()
         profile_id = int(profile_row["id"]) if profile_row else None
+        show_settings = settings_available(conn)
         shelves = [
             _serialize_shelf(s)
             for s in build_recommendation_shelves(conn, profile_id=profile_id)
@@ -95,7 +98,11 @@ def build_session_hub_payload(
             },
         ],
         "import_prompt": import_prompt,
-        "top_bar": build_top_bar(state=state, profile_name=profile_label),
+        "top_bar": build_top_bar(
+            state=state,
+            profile_name=profile_label,
+            show_settings=show_settings,
+        ),
         "nav_tabs": nav_tabs(),
         "touch_chrome": touch_chrome(),
         "bottom_dock": bottom_dock(session_active=session_active),

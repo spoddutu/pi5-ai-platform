@@ -24,6 +24,7 @@ from cooking_assistant.catalog_service import (
     list_instant,
 )
 from cooking_assistant.debug_agent_log import agent_debug_log
+from cooking_assistant.preferences_service import settings_available
 from cooking_assistant.display.chrome import (
     bottom_dock,
     build_top_bar,
@@ -274,7 +275,11 @@ def build_discovery_payload(
         "sections": sections,
         "empty_catalog": recipe_count == 0,
         "preview_recipes": [_card_dict(c) for c in flat_preview],
-        "top_bar": build_top_bar(state=state, profile_name=profile_label),
+        "top_bar": build_top_bar(
+            state=state,
+            profile_name=profile_label,
+            show_settings=settings_available(conn),
+        ),
         "nav_tabs": nav_tabs(),
         "touch_chrome": touch_chrome(),
         "bottom_dock": bottom_dock(session_active=session_active),

@@ -79,6 +79,41 @@ class PdfSharingConfig:
 
 
 @dataclass(frozen=True)
+class ConversationLanguageEntry:
+    code: str
+    label_english: str
+    piper_model: str | None = None
+    piper_model_env: str | None = None
+
+
+@dataclass(frozen=True)
+class UserPreferencesConfig:
+    default_conversation_language: str = "en"
+    conversation_languages: tuple[ConversationLanguageEntry, ...] = (
+        ConversationLanguageEntry(
+            code="en",
+            label_english="English",
+            piper_model_env="PI5_PIPER_MODEL",
+        ),
+        ConversationLanguageEntry(
+            code="es",
+            label_english="Spanish",
+            piper_model="~/.local/share/piper/es_ES-sharvard-medium.onnx",
+        ),
+        ConversationLanguageEntry(
+            code="hi",
+            label_english="Hindi",
+            piper_model="~/.local/share/piper/hi_IN-medium.onnx",
+        ),
+        ConversationLanguageEntry(
+            code="te",
+            label_english="Telugu",
+            piper_model="~/.local/share/piper/te_IN-medium.onnx",
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class IngestionConfig:
     user_agent: str = (
         "pi5-cooking-assistant/1.0 (+https://github.com/local/pi5-ai-platform)"
@@ -91,6 +126,7 @@ class IngestionConfig:
 @dataclass(frozen=True)
 class CookingAssistantConfig:
     session: SessionConfig = field(default_factory=SessionConfig)
+    user_preferences: UserPreferencesConfig = field(default_factory=UserPreferencesConfig)
     ingestion: IngestionConfig = field(default_factory=IngestionConfig)
     pdf_sharing: PdfSharingConfig = field(default_factory=PdfSharingConfig)
 
@@ -241,6 +277,48 @@ def _load_yaml_mapping_minimal(text: str) -> dict[str, Any]:
             container[key] = parse_scalar(value_part)
 
     return root
+
+
+def _parse_user_preferences(data: Any) -> UserPreferencesConfig:
+    defaults = UserPreferencesConfig()
+    if data is None:
+        return defaults
+    mapping = _expect_mapping(data, context="user_preferences")
+    default_lang = str(
+        mapping.get("default_conversation_language", defaults.default_conversation_language)
+    ).strip().lower()
+    languages_raw = mapping.get("conversation_languages", ())
+    if not isinstance(languages_raw, list):
+        raise ConfigError("user_preferences.conversation_languages must be a list")
+    languages: list[ConversationLanguageEntry] = []
+    for index, item in enumerate(languages_raw):
+        entry_map = _expect_mapping(item, context=f"conversation_languages[{index}]")
+        code = str(entry_map.get("code", "")).strip().lower()
+        label = str(entry_map.get("label_english", "")).strip()
+        if not code or not label:
+            raise ConfigError("conversation_languages entries require code and label_english")
+        languages.append(
+            ConversationLanguageEntry(
+                code=code,
+                label_english=label,
+                piper_model=(
+                    str(entry_map["piper_model"]).strip()
+                    if entry_map.get("piper_model")
+                    else None
+                ),
+                piper_model_env=(
+                    str(entry_map["piper_model_env"]).strip()
+                    if entry_map.get("piper_model_env")
+                    else None
+                ),
+            )
+        )
+    if not languages:
+        raise ConfigError("user_preferences.conversation_languages must not be empty")
+    return UserPreferencesConfig(
+        default_conversation_language=default_lang,
+        conversation_languages=tuple(languages),
+    )
 
 
 def _parse_ingestion(data: Any) -> IngestionConfig:
@@ -411,6 +489,7 @@ def load_cooking_assistant_config(path: Path | None = None) -> CookingAssistantC
     root = _expect_mapping(raw, context="root")
     return CookingAssistantConfig(
         session=_parse_session(root.get("session")),
+        user_preferences=_parse_user_preferences(root.get("user_preferences")),
         ingestion=_parse_ingestion(root.get("ingestion")),
         pdf_sharing=_parse_pdf_sharing(root.get("pdf_sharing")),
     )

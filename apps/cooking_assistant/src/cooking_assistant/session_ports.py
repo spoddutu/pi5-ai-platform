@@ -38,8 +38,14 @@ class SessionPorts:
 class AppContextListenPort:
     """Pi / mock listen adapter backed by AppContext.speech_input."""
 
-    def __init__(self, ctx: AppContext) -> None:
+    def __init__(
+        self,
+        ctx: AppContext,
+        *,
+        conversation_language_holder: dict[str, str] | None = None,
+    ) -> None:
         self._ctx = ctx
+        self._conversation_language_holder = conversation_language_holder
 
     def listen(self, *, timeout_seconds: float) -> SpeechListenResult:
         speech_input = self._ctx.speech_input
@@ -47,6 +53,12 @@ class AppContextListenPort:
             raise CoreError(
                 CoreErrorCode.AUDIO_DEVICE_ERROR,
                 "speech_input is required for Hey Chef sessions",
+            )
+        if self._conversation_language_holder is not None:
+            setattr(
+                speech_input,
+                "last_conversation_language",
+                self._conversation_language_holder.get("code", "en"),
             )
         with exclusive_microphone_access(self._ctx.wake_word):
             return speech_input.listen(timeout_seconds=timeout_seconds)
@@ -65,10 +77,15 @@ class CoordinatorSpeakPort:
 def app_context_session_ports(
     ctx: AppContext,
     coordinator: AudioCoordinator,
+    *,
+    conversation_language_holder: dict[str, str] | None = None,
 ) -> SessionPorts:
     """Session I/O adapters for production and integration tests using AppContext."""
     return SessionPorts(
-        listen=AppContextListenPort(ctx),
+        listen=AppContextListenPort(
+            ctx,
+            conversation_language_holder=conversation_language_holder,
+        ),
         speak=CoordinatorSpeakPort(coordinator),
         vision=None,
     )

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from cooking_assistant.catalog_service import list_instant, SortMode
 from cooking_assistant.healthy_service import list_filtered
 from cooking_assistant.models import Recipe
+from cooking_assistant.preferences_service import preferred_cuisine_names
 from cooking_assistant.recipe_repository import fetch_popularity_scores, fetch_recipe
 
 DEFAULT_MAX_PER_CREATOR = 2
@@ -148,10 +149,35 @@ def _because_you_cooked_shelf(
 ) -> RecommendationShelf:
     anchors = _recent_signal_recipes(conn, profile_id, limit=5)
     if not anchors:
+        preferred = preferred_cuisine_names(conn, profile_id)
+        if not preferred:
+            return RecommendationShelf(
+                shelf_id="because_you_cooked",
+                title="Because You Cooked…",
+                items=(),
+            )
+        candidates = conn.execute(
+            """
+            SELECT * FROM recipes
+            WHERE variant_of_recipe_id IS NULL AND cuisine IN ({})
+            """.format(",".join("?" * len(preferred))),
+            tuple(sorted(preferred)),
+        ).fetchall()
+        popularity = fetch_popularity_scores(conn)
+        ranked: list[tuple[Recipe, float, str]] = []
+        for row in candidates:
+            recipe = Recipe.from_row(row)
+            if recipe.id is None or recipe.cuisine not in preferred:
+                continue
+            score = popularity.get(recipe.id, 0.0) + 3.0
+            reason = f"Picked for your {recipe.cuisine} taste"
+            ranked.append((recipe, score, reason))
+        ranked.sort(key=lambda t: (-t[1], t[0].title.lower()))
+        items = _diversity_cap(ranked, max_per_creator=max_per_creator)[:shelf_size]
         return RecommendationShelf(
             shelf_id="because_you_cooked",
             title="Because You Cooked…",
-            items=(),
+            items=tuple(items),
         )
 
     anchor_cuisines = {a.cuisine for a in anchors if a.cuisine}

@@ -56,6 +56,13 @@ function renderTopBar(payload) {
     );
   });
   topBarEl.appendChild(tabs);
+
+  const settings = top.settings;
+  if (settings && screen !== "user_preferences") {
+    topBarEl.appendChild(
+      button(settings.label || "Settings", "settings-btn", () => cmd(settings.command))
+    );
+  }
 }
 
 function renderDock(payload) {
@@ -84,10 +91,85 @@ function renderDock(payload) {
     )
   );
 
-  const cta = dock.session_cta || {};
-  dockEl.appendChild(
-    button(cta.label || "Hey Chef", "dock-btn primary", () => cmd(cta.command || "hey_chef"))
+  const cta = dock.session_cta;
+  if (cta) {
+    dockEl.appendChild(
+      button(cta.label || "Hey Chef", "dock-btn primary", () => cmd(cta.command || "hey_chef"))
+    );
+  }
+}
+
+function renderPreferences(payload) {
+  viewEl.replaceChildren();
+  viewEl.appendChild(el("h1", "prefs-title", payload.title || "Your preferences"));
+  viewEl.appendChild(el("p", "prefs-subtitle", payload.subtitle || ""));
+
+  const selected = new Set(payload.selected_cuisine_ids || []);
+  let language = payload.conversation_language || payload.default_conversation_language || "en";
+
+  (payload.cuisine_groups || []).forEach((group) => {
+    const section = el("section", "prefs-group");
+    section.appendChild(el("h2", "", group.region_group || "Cuisines"));
+    const row = el("div", "prefs-chip-row");
+    (group.chips || []).forEach((chip) => {
+      const active = selected.has(chip.cuisine_id);
+      const chipBtn = button(
+        chip.name,
+        `prefs-chip${active ? " active" : ""}`,
+        () => {
+          if (selected.has(chip.cuisine_id)) selected.delete(chip.cuisine_id);
+          else selected.add(chip.cuisine_id);
+          chipBtn.classList.toggle("active");
+        },
+        { "aria-pressed": active }
+      );
+      row.appendChild(chipBtn);
+    });
+    section.appendChild(row);
+    viewEl.appendChild(section);
+  });
+
+  const langSection = el("section", "prefs-group");
+  langSection.appendChild(el("h2", "", "Conversation language"));
+  const langRow = el("div", "prefs-lang-row");
+  (payload.language_options || []).forEach((opt) => {
+    langRow.appendChild(
+      button(
+        opt.label,
+        `prefs-lang${opt.selected ? " active" : ""}`,
+        () => {
+          language = opt.code;
+          langRow.querySelectorAll(".prefs-lang").forEach((node) => node.classList.remove("active"));
+          langRow.querySelectorAll(".prefs-lang").forEach((node) => {
+            if (node.textContent === opt.label) node.classList.add("active");
+          });
+        },
+        { "aria-pressed": !!opt.selected }
+      )
+    );
+  });
+  langSection.appendChild(langRow);
+  viewEl.appendChild(langSection);
+
+  const actions = el("div", "prefs-actions");
+  const save = payload.primary_action || {};
+  actions.appendChild(
+    button(save.label || "Continue", "card-btn primary", () =>
+      cmd(save.command || "preferences_save", {
+        cuisine_ids: Array.from(selected),
+        conversation_language: language,
+      })
+    )
   );
+  const skip = payload.skip_action;
+  if (skip) {
+    actions.appendChild(
+      button(skip.label || "Skip for now", "tile-btn", () =>
+        cmd(skip.command || "preferences_skip", { conversation_language: language })
+      )
+    );
+  }
+  viewEl.appendChild(actions);
 }
 
 function renderHub(payload) {
@@ -339,7 +421,8 @@ function renderView(kind, payload) {
   renderTopBar(payload);
   renderDock(payload);
   const screen = payload.screen || kind;
-  if (screen === "session_hub" || kind === "session_hub") renderHub(payload);
+  if (screen === "user_preferences" || kind === "user_preferences") renderPreferences(payload);
+  else if (screen === "session_hub" || kind === "session_hub") renderHub(payload);
   else if (screen === "discovery" || kind === "discovery") renderDiscovery(payload);
   else if (screen === "meal_planner" || kind === "meal_planner") renderMealPlanner(payload);
   else if (screen === "grocery_rollup" || kind === "grocery_rollup") renderGrocery(payload);

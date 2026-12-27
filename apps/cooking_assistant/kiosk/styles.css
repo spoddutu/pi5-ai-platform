@@ -67,6 +67,41 @@ html, body {
   overflow-x: auto;
 }
 
+.settings-btn, .prefs-chip, .prefs-lang {
+  min-height: var(--min-touch);
+  min-width: var(--min-touch);
+  border: none;
+  border-radius: var(--radius);
+  background: #2d354d;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 600;
+  padding: 8px 16px;
+  cursor: pointer;
+}
+
+.prefs-title { margin: 0 0 4px 0; font-size: 28px; }
+.prefs-subtitle { color: var(--muted); margin: 0 0 12px 0; }
+.prefs-group { margin-bottom: 12px; }
+.prefs-chip-row, .prefs-lang-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.prefs-chip.active, .prefs-lang.active {
+  background: var(--accent);
+  color: #0c1a12;
+}
+.prefs-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 12px;
+}
+.card-btn.primary {
+  background: var(--accent);
+  color: #0c1a12;
+}
+
 .tab-btn, .dock-btn, .card-btn, .tile-btn, .pill-btn, .recipe-btn {
   min-height: var(--min-touch);
   min-width: var(--min-touch);

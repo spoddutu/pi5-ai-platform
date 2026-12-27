@@ -1,5 +1,7 @@
 """EventBus topic names for cooking_assistant (spec §2)."""
 
+USER_PREFERENCES_UPDATED = "user.preferences.updated"
+
 SESSION_HEY_CHEF_STARTED = "session.hey_chef.started"
 SESSION_HEY_CHEF_ENDED = "session.hey_chef.ended"
 
@@ -26,6 +28,9 @@ RECIPE_EXPORT_FAILED = "recipe.export.failed"
 # Internal UI → coordinator intents (not spec product topics).
 UI_INTENT_HEY_CHEF = "hey_chef"
 UI_INTENT_DONE = "done"
+UI_CMD_OPEN_SETTINGS = "open_settings"
+UI_CMD_PREFERENCES_SAVE = "preferences_save"
+UI_CMD_PREFERENCES_SKIP = "preferences_skip"
 
 # Meal planner / hub navigation (touch or voice via TOPIC_COMMAND).
 UI_CMD_NAV_10_DAY = "nav_10_day"
@@ -49,6 +54,9 @@ UI_CMD_DISCOVERY_SELECT = "discovery_select"
 ALL_PUBLISH_UI_INTENTS: tuple[str, ...] = (
     UI_INTENT_HEY_CHEF,
     UI_INTENT_DONE,
+    UI_CMD_OPEN_SETTINGS,
+    UI_CMD_PREFERENCES_SAVE,
+    UI_CMD_PREFERENCES_SKIP,
     UI_CMD_NAV_HOME,
     UI_CMD_NAV_BROWSE,
     UI_CMD_NAV_HEALTHY,

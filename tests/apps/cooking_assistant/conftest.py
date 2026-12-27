@@ -8,12 +8,9 @@ import pytest
 
 from cooking_assistant.db.migrate import connect, migrate
 
-_SEED_SQL = Path(__file__).resolve().parent / "fixtures" / "catalog_seed.sql"
+from fixtures import seed_catalog
 
-
-def seed_catalog(conn: sqlite3.Connection) -> None:
-    conn.executescript(_SEED_SQL.read_text(encoding="utf-8"))
-    conn.commit()
+__all__ = ["seed_catalog"]
 
 
 @pytest.fixture

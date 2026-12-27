@@ -7,6 +7,7 @@ from pi5_core.state.machine import TransitionSpec
 
 class CookingAssistantState(StrEnum):
     BOOT = "boot"
+    USER_PREFERENCES = "user_preferences"
     SESSION_IDLE = "session_idle"
     DISCOVERY_NAV = "discovery_nav"
     LISTENING = "listening"
@@ -48,6 +49,12 @@ def cooking_assistant_transition_spec() -> TransitionSpec:
     """Allowed Cooking Assistant flow transitions (spec §2)."""
     allowed: dict[str, frozenset[str]] = {
         CookingAssistantState.BOOT.value: frozenset(
+            {
+                CookingAssistantState.SESSION_IDLE.value,
+                CookingAssistantState.USER_PREFERENCES.value,
+            }
+        ),
+        CookingAssistantState.USER_PREFERENCES.value: frozenset(
             {CookingAssistantState.SESSION_IDLE.value}
         ),
         CookingAssistantState.SESSION_IDLE.value: frozenset(
@@ -55,12 +62,16 @@ def cooking_assistant_transition_spec() -> TransitionSpec:
                 CookingAssistantState.LISTENING.value,
                 CookingAssistantState.DISCOVERY_NAV.value,
                 CookingAssistantState.EXPORTING_PDF.value,
+                CookingAssistantState.USER_PREFERENCES.value,
             }
         ),
         CookingAssistantState.DISCOVERY_NAV.value: frozenset(
             _HUB_NAV
             | _SESSION_ACTIVE
-            | {CookingAssistantState.SESSION_ENDED.value}
+            | {
+                CookingAssistantState.SESSION_ENDED.value,
+                CookingAssistantState.USER_PREFERENCES.value,
+            }
         ),
         CookingAssistantState.LISTENING.value: frozenset(
             _SESSION_LOOP

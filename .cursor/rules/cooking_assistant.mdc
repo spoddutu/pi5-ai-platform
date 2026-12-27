@@ -1,5 +1,5 @@
 ---
-description: Architectural guardrails and invariants for the cooking_assistant app (Draft v1.4)
+description: Architectural guardrails and invariants for the cooking_assistant app (Draft v1.5)
 globs:
   - apps/cooking_assistant/**
   - config/cooking_assistant.yaml
@@ -7,7 +7,7 @@ globs:
 alwaysApply: false
 ---
 
-Canonical product and behavior spec: [cooking_assistant.md](../../apps/cooking_assistant/spec/cooking_assistant.md) (Draft v1.4).
+Canonical product and behavior spec: [cooking_assistant.md](../../apps/cooking_assistant/spec/cooking_assistant.md) (Draft v1.5).
 
 Global guardrails in [.cursor/rules/pi5-core.mdc](pi5-core.mdc) and [System & Application Design](../../docs/blueprint/system-design.md) still apply to all work in this app.
 
@@ -34,6 +34,7 @@ Global guardrails in [.cursor/rules/pi5-core.mdc](pi5-core.mdc) and [System & Ap
 Use these `FlowStateMachine` states with allowed transitions enforced (`CoreError(INVALID_TRANSITION)` on invalid moves):
 
 - `BOOT` / `SESSION_IDLE`
+- `USER_PREFERENCES` (one-time onboarding or Settings; spec §11)
 - `DISCOVERY_NAV`
 - `LISTENING`
 - `THINKING`
@@ -48,6 +49,7 @@ Use these `FlowStateMachine` states with allowed transitions enforced (`CoreErro
 
 Publish/subscribe using these topic names and semantics:
 
+- User: `user.preferences.updated`
 - Session: `session.hey_chef.started`, `session.hey_chef.ended`
 - Vision: `vision.snapshot.requested`, `vision.snapshot.captured`
 - Recipe: `recipe.imported`, `recipe.favorited`, `recipe.scaled`

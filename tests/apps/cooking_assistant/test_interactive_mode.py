@@ -80,7 +80,17 @@ def _make_context(
 def _app_db(tmp_path: Path) -> AppDatabase:
     db_path = tmp_path / "interactive.sqlite"
     migrate(db_path=db_path)
-    return AppDatabase(db_path)
+    db = AppDatabase(db_path)
+    conn = db.get_connection()
+    conn.execute(
+        """
+        UPDATE cooker_profiles
+        SET onboarding_completed_at = '2020-01-01T00:00:00Z'
+        WHERE id = 1
+        """
+    )
+    conn.commit()
+    return db
 
 
 def _run_commands_file(
