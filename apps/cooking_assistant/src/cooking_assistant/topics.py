@@ -1,0 +1,28 @@
+"""EventBus topic names for cooking_assistant (spec §2)."""
+
+SESSION_HEY_CHEF_STARTED = "session.hey_chef.started"
+SESSION_HEY_CHEF_ENDED = "session.hey_chef.ended"
+
+VISION_SNAPSHOT_REQUESTED = "vision.snapshot.requested"
+VISION_SNAPSHOT_CAPTURED = "vision.snapshot.captured"
+
+RECIPE_IMPORTED = "recipe.imported"
+RECIPE_FAVORITED = "recipe.favorited"
+RECIPE_SCALED = "recipe.scaled"
+
+HEALTHY_FILTER_APPLIED = "healthy.filter.applied"
+HEALTHY_VARIANT_GENERATED = "healthy.variant.generated"
+
+SUBSTITUTION_PROPOSED = "substitution.proposed"
+SUBSTITUTION_APPLIED = "substitution.applied"
+
+MEAL_PLAN_UPDATED = "meal_plan.updated"
+MEAL_PLAN_ROLLUP_READY = "meal_plan.rollup_ready"
+
+RECIPE_EXPORT_REQUESTED = "recipe.export.requested"
+RECIPE_EXPORT_COMPLETED = "recipe.export.completed"
+RECIPE_EXPORT_FAILED = "recipe.export.failed"
+
+# Internal UI → coordinator intents (not spec product topics).
+UI_INTENT_HEY_CHEF = "hey_chef"
+UI_INTENT_DONE = "done"

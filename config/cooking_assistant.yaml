@@ -1,0 +1,37 @@
+session:
+  idle_timeout_seconds: 120
+  listen_timeout_seconds: 8.0
+  audio_cooldown_seconds: 0.25
+
+pdf_sharing:
+  default_template: compact_card      # compact_card | step_guide
+  paper_size: letter                  # letter | a4
+  output_dir: data/exports/recipes
+  include:
+    scaled_ingredients: true
+    substitutions: true
+    cooker_notes: false
+    source_attribution: true
+    timers_and_temps: true
+    nutrition_estimates: true
+    allergen_tags: true
+    qr_code: true
+  privacy:
+    redact_profile_names: true
+    redact_cook_history: true
+  channels:
+    lan_qr:
+      enabled: true
+      ttl_seconds: 900
+    email:
+      enabled: false
+      require_ui_confirm: true
+      allowed_recipients: []
+    webhook:
+      enabled: false
+      require_ui_confirm: true
+      endpoint_url: ""
+    print_spool:
+      enabled: false
+      printer_name: ""
+      copies: 1

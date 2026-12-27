@@ -1,0 +1,99 @@
+---
+description: Architectural guardrails and invariants for the cooking_assistant app (Draft v1.4)
+globs:
+  - apps/cooking_assistant/**
+  - config/cooking_assistant.yaml
+  - tests/apps/cooking_assistant/**
+alwaysApply: false
+---
+
+Canonical product and behavior spec: [cooking_assistant.md](../../apps/cooking_assistant/spec/cooking_assistant.md) (Draft v1.4).
+
+Global guardrails in [.cursor/rules/pi5-core.mdc](pi5-core.mdc) and [System & Application Design](../../docs/blueprint/system-design.md) still apply to all work in this app.
+
+## Repository boundaries
+
+- Do **not** modify `packages/pi5_core/` for cooking-specific prompts, UI, recipe logic, or meal-plan behavior.
+- Keep all `cooking_assistant`-specific code, assets, and tests under `apps/cooking_assistant/` (and matching tests under `tests/apps/cooking_assistant/`).
+- Load runtime settings from `config/cooking_assistant.yaml` (see spec §8 for `pdf_sharing`).
+
+## Single-app lifecycle
+
+- Run exclusively via `pi5_core` `SingleAppRunner` + `AppContext`; one app owns hardware at a time.
+- Start and release `camera`, `speech` / mic capture, and TTS in the runner lifecycle with `try/finally` and signal handlers (`SIGINT` / `SIGTERM`).
+- On stop or process exit, tear down hardware exclusively—no leaked capture streams or background audio threads.
+
+## EventBus vs FlowStateMachine
+
+- **EventBus** transports signals only; it does not own business logic or authoritative session state.
+- A **single flow coordinator** (e.g. `CookingAssistantFlow`) validates every transition through `FlowStateMachine`, runs side effects, and is the only place that should react to bus events to change flow state.
+- UI and hardware adapters must **not** subscribe to `EventBus` topics and mutate flow or hardware directly; route intents through the flow coordinator / state machine.
+
+### Flow states (spec §2)
+
+Use these `FlowStateMachine` states with allowed transitions enforced (`CoreError(INVALID_TRANSITION)` on invalid moves):
+
+- `BOOT` / `SESSION_IDLE`
+- `DISCOVERY_NAV`
+- `LISTENING`
+- `THINKING`
+- `SPEAKING`
+- `STEP_ACTIVE`
+- `SUBSTITUTION_REVIEW`
+- `HEALTHY_SWAP_REVIEW`
+- `EXPORTING_PDF`
+- `SESSION_ENDED`
+
+### EventBus topics (spec §2)
+
+Publish/subscribe using these topic names and semantics:
+
+- Session: `session.hey_chef.started`, `session.hey_chef.ended`
+- Vision: `vision.snapshot.requested`, `vision.snapshot.captured`
+- Recipe: `recipe.imported`, `recipe.favorited`, `recipe.scaled`
+- Healthy: `healthy.filter.applied`, `healthy.variant.generated`
+- Substitution: `substitution.proposed`, `substitution.applied`
+- Meal plan: `meal_plan.updated`, `meal_plan.rollup_ready`
+- Export: `recipe.export.requested`, `recipe.export.completed`, `recipe.export.failed`
+
+## Hey Chef (session loop, not wake-word)
+
+- **No** always-on background wake-word daemon (unlike `photobooth_coach` idle wake listening).
+- **Hey Chef** is UI-triggered only: tap starts an intentional session loop  
+  `SESSION_IDLE` → `LISTENING` → `THINKING` → `SPEAKING` → `LISTENING`, until **Done**, explicit exit utterance, or idle timeout (default **120s** after speaking completes).
+- Mic / speech capture is active only during an intentional session in `LISTENING`, `THINKING`, or `SPEAKING`—not while idle on the home hub.
+
+## Vision
+
+- On-demand snapshots only: emit `vision.snapshot.requested` / `vision.snapshot.captured`.
+- Do **not** stream continuous video to cloud APIs; trigger vision/LLM on explicit step states or snapshot requests (per `pi5-core`).
+
+## Audio
+
+- Coordinate TTS and mic per `pi5_core` (pause mic during `SPEAKING`, cooldown after TTS before resuming `LISTENING`).
+- Optional **WebRTC VAD** during `LISTENING` is allowed for endpointing; that is not live human A/V calling.
+- **No** live peer-to-peer human video/audio calling (WebRTC or otherwise) in v1.x.
+
+## PDF export (spec §8)
+
+- Honor `config/cooking_assistant.yaml` → `pdf_sharing` for templates, includes, privacy redaction, and channels.
+- Generate deterministic PDFs keyed by  
+  `(recipe_id, servings, template, nutrition_flag, redaction_hash, file_sha256)`; reuse cache when unchanged.
+- Gate **email**, **webhook**, and **print_spool** on **both** config `enabled` flags **and** explicit UI confirmation (`require_ui_confirm` where applicable).
+- Audit every export in `recipe_exports` (`export_id`, `recipe_id`, `servings`, `template`, `channel`, `file_hash`, `status`, `exported_at`).
+
+## Nutrition
+
+- Show **approximate estimates only**; never clinical, medical, or lab-grade calorie/macro claims.
+- When nutrition is shown (UI or PDF), display `confidence`: `verified_label` | `llm_estimated` and a clear **non-medical disclaimer** (spec §3 / §8 `include.nutrition_estimates`).
+
+## Reference implementation shape
+
+When implementing app code, mirror `photobooth_coach` layout:
+
+- `states.py` — `StrEnum` states + `TransitionSpec` factory (e.g. `cooking_assistant_transition_spec()`)
+- `flow.py` — flow coordinator class wiring `EventBus`, hardware, and `FlowStateMachine`
+- `cli.py` — `SingleAppRunner` entry and argparse
+- `__main__.py` — module execution hook
+
+Keep kiosk/UI modules under `apps/cooking_assistant/` only; follow spec §10 for Touch Display 2 ergonomics when building UI in later tasks.
