@@ -12,6 +12,12 @@ from pi5_core.state.store import SessionRecord
 
 from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.config import CookingAssistantConfig, SessionConfig
+from cooking_assistant.display.chrome import bottom_dock, nav_tabs, touch_chrome
+from cooking_assistant.display.export_drawer import (
+    build_export_completion_toast,
+    build_export_drawer_payload,
+    build_export_qr_view,
+)
 from cooking_assistant.display.meal_planner import (
     build_grocery_rollup_payload,
     build_meal_planner_payload,
@@ -181,6 +187,10 @@ class CookingAssistantFlow(AppLifecycle):
             self._handle_meal_plan_command(ctx, intent, payload)
             return
         if intent == UI_CMD_EXPORT_PDF:
+            phase = str(payload.get("phase", "export")).lower()
+            if phase == "drawer":
+                self.show_export_drawer(ctx, payload)
+                return
             self._handle_export_pdf_command(ctx, payload)
             return
         if intent == UI_INTENT_HEY_CHEF:
@@ -214,6 +224,10 @@ class CookingAssistantFlow(AppLifecycle):
 
     def show_hub(self, ctx: AppContext) -> None:
         self.set_session_field(ctx, screen="session_hub")
+        session_active = (
+            self._hey_chef_controller is not None
+            and self._hey_chef_controller.session_active
+        )
         self._emit_display(
             ctx,
             kind="session_hub",
@@ -221,8 +235,42 @@ class CookingAssistantFlow(AppLifecycle):
                 "state": CookingAssistantState.SESSION_IDLE.value,
                 "screen": "session_hub",
                 "cta": UI_INTENT_HEY_CHEF,
+                "nav_tabs": nav_tabs(),
+                "touch_chrome": touch_chrome(),
+                "bottom_dock": bottom_dock(session_active=session_active),
             },
         )
+
+    def show_export_drawer(self, ctx: AppContext, payload: dict[str, Any]) -> None:
+        recipe_id_raw = payload.get("recipe_id")
+        if recipe_id_raw is None:
+            record = ctx.store.get_or_create(
+                ctx.app_name,
+                ctx.session_id,
+                initial_state=CookingAssistantState.SESSION_IDLE.value,
+            )
+            recipe_id_raw = record.data.get("export_recipe_id") or record.data.get(
+                "active_recipe_id"
+            )
+        recipe_id = int(recipe_id_raw) if recipe_id_raw is not None else None
+        servings_raw = payload.get("servings", 4)
+        session_active = (
+            self._hey_chef_controller is not None
+            and self._hey_chef_controller.session_active
+        )
+        drawer_payload = build_export_drawer_payload(
+            self._config.pdf_sharing,
+            state=ctx.state_machine.current_state,
+            recipe_id=recipe_id,
+            servings=float(servings_raw),
+            selected_channel=payload.get("channel"),
+            selected_template=payload.get("template"),
+            selected_paper=payload.get("paper_size"),
+            drawer_phase="configure",
+            session_active=session_active,
+        )
+        self.set_session_field(ctx, screen="export_drawer", export_recipe_id=recipe_id)
+        self._emit_display(ctx, kind="export_drawer", payload=drawer_payload)
 
     def show_meal_planner(self, ctx: AppContext) -> None:
         conn = self._meal_plan_connection()
@@ -346,6 +394,26 @@ class CookingAssistantFlow(AppLifecycle):
         )
 
         self.transition(ctx.state_machine, CookingAssistantState.EXPORTING_PDF.value)
+        self.set_session_field(ctx, screen="export_drawer")
+        session_active = (
+            self._hey_chef_controller is not None
+            and self._hey_chef_controller.session_active
+        )
+        self._emit_display(
+            ctx,
+            kind="export_drawer",
+            payload=build_export_drawer_payload(
+                self._config.pdf_sharing,
+                state=CookingAssistantState.EXPORTING_PDF.value,
+                recipe_id=request.recipe_id,
+                servings=request.servings,
+                selected_channel=request.channel,
+                selected_template=request.template,
+                selected_paper=request.paper_size,
+                drawer_phase="exporting",
+                session_active=session_active,
+            ),
+        )
         self.publish(
             ctx,
             RECIPE_EXPORT_REQUESTED,
@@ -369,6 +437,17 @@ class CookingAssistantFlow(AppLifecycle):
                 "metadata": dict(result.metadata),
             }
             self.publish(ctx, RECIPE_EXPORT_COMPLETED, completed_payload)
+            metadata = dict(result.metadata)
+            toast = build_export_completion_toast(
+                cache_hit=result.cache_hit,
+                file_hash=result.file_hash,
+                channel=result.channel,
+            )
+            qr = build_export_qr_view(
+                self._config.pdf_sharing,
+                metadata,
+                channel=result.channel,
+            )
             self._emit_display(
                 ctx,
                 kind="export_pdf_receipt",
@@ -376,30 +455,92 @@ class CookingAssistantFlow(AppLifecycle):
                     "cache_hit": result.cache_hit,
                     "file_hash": result.file_hash,
                     "channel": result.channel,
-                    "metadata": dict(result.metadata),
+                    "metadata": metadata,
                 },
+            )
+            self._emit_display(
+                ctx,
+                kind="export_drawer",
+                payload=build_export_drawer_payload(
+                    self._config.pdf_sharing,
+                    state=CookingAssistantState.SESSION_IDLE.value,
+                    recipe_id=result.recipe_id,
+                    servings=result.servings,
+                    selected_channel=result.channel,
+                    selected_template=result.template,
+                    selected_paper=request.paper_size,
+                    drawer_phase="completed",
+                    cached_file_hash=result.file_hash,
+                    toast=toast,
+                    qr=qr,
+                    session_active=session_active,
+                ),
             )
         except (ExportChannelDenied, ExportValidationError, RecipeNotFoundError) as exc:
             logger.warning("recipe export failed: %s", exc)
+            error_text = str(exc)
             self.publish(
                 ctx,
                 RECIPE_EXPORT_FAILED,
                 {
                     "recipe_id": request.recipe_id,
                     "channel": request.channel,
-                    "error": str(exc),
+                    "error": error_text,
                 },
+            )
+            self._emit_display(
+                ctx,
+                kind="export_drawer",
+                payload=build_export_drawer_payload(
+                    self._config.pdf_sharing,
+                    state=CookingAssistantState.SESSION_IDLE.value,
+                    recipe_id=request.recipe_id,
+                    servings=request.servings,
+                    selected_channel=request.channel,
+                    selected_template=request.template,
+                    selected_paper=request.paper_size,
+                    drawer_phase="failed",
+                    toast=build_export_completion_toast(
+                        cache_hit=False,
+                        file_hash="",
+                        channel=request.channel,
+                        error=error_text,
+                    ),
+                    session_active=session_active,
+                ),
             )
         except Exception as exc:
             logger.exception("recipe export error")
+            error_text = str(exc)
             self.publish(
                 ctx,
                 RECIPE_EXPORT_FAILED,
                 {
                     "recipe_id": request.recipe_id,
                     "channel": request.channel,
-                    "error": str(exc),
+                    "error": error_text,
                 },
+            )
+            self._emit_display(
+                ctx,
+                kind="export_drawer",
+                payload=build_export_drawer_payload(
+                    self._config.pdf_sharing,
+                    state=CookingAssistantState.SESSION_IDLE.value,
+                    recipe_id=request.recipe_id,
+                    servings=request.servings,
+                    selected_channel=request.channel,
+                    selected_template=request.template,
+                    selected_paper=request.paper_size,
+                    drawer_phase="failed",
+                    toast=build_export_completion_toast(
+                        cache_hit=False,
+                        file_hash="",
+                        channel=request.channel,
+                        error=error_text,
+                    ),
+                    session_active=session_active,
+                ),
             )
         finally:
             self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)

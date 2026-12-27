@@ -28,25 +28,8 @@ from cooking_assistant.meal_plan_service import (
 )
 from cooking_assistant.meal_plan_service import GroceryRollup, MacroRollup
 from cooking_assistant.recipe_repository import fetch_recipe
-from cooking_assistant.topics import (
-    UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
-    UI_CMD_NAV_10_DAY,
-    UI_CMD_NAV_HOME,
-)
-
-_NAV_TABS: tuple[dict[str, str], ...] = (
-    {"id": "home", "label": "Home", "command": UI_CMD_NAV_HOME},
-    {"id": "browse", "label": "Browse", "command": "nav_browse"},
-    {"id": "healthy", "label": "Healthy", "command": "nav_healthy"},
-    {"id": "instant", "label": "Instant", "command": "nav_instant"},
-    {"id": "10_day", "label": "10-Day", "command": UI_CMD_NAV_10_DAY},
-    {"id": "saved", "label": "Saved", "command": "nav_saved"},
-)
-
-_TOUCH_CHROME: dict[str, Any] = {
-    "min_touch_target_px": 56,
-    "resolution": {"width": 1280, "height": 720},
-}
+from cooking_assistant.display.chrome import bottom_dock, nav_tabs, touch_chrome
+from cooking_assistant.topics import UI_CMD_MEAL_PLAN_GROCERY_ROLLUP
 
 _PLANNER_VOICE_ALIASES: dict[str, str] = {
     "grocery rollup": UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
@@ -166,8 +149,9 @@ def build_meal_planner_payload(
         "screen": screen,
         "days": days,
         "disclaimer": macro.disclaimer,
-        "nav_tabs": list(_NAV_TABS),
-        "touch_chrome": dict(_TOUCH_CHROME),
+        "nav_tabs": nav_tabs(),
+        "touch_chrome": touch_chrome(),
+        "bottom_dock": bottom_dock(),
         "actions": {
             "grocery_rollup": UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
         },
@@ -189,6 +173,7 @@ def build_grocery_rollup_payload(
         "macro": serialize_macro_rollup(macro),
         "ten_day_average": macro.ten_day_average.to_dict(),
         "disclaimer": macro.disclaimer,
-        "nav_tabs": list(_NAV_TABS),
-        "touch_chrome": dict(_TOUCH_CHROME),
+        "nav_tabs": nav_tabs(),
+        "touch_chrome": touch_chrome(),
+        "bottom_dock": bottom_dock(),
     }

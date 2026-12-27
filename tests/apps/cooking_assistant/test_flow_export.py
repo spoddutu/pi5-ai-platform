@@ -76,4 +76,13 @@ def test_export_pdf_publishes_bus_topics(tmp_path: Path) -> None:
     assert ctx.state_machine.current_state == CookingAssistantState.SESSION_IDLE.value
     receipt = [v for v in display.cooking_views if v["kind"] == "export_pdf_receipt"]
     assert len(receipt) == 1
+    drawer_done = [
+        v
+        for v in display.cooking_views
+        if v["kind"] == "export_drawer"
+        and v["payload"].get("drawer_phase") == "completed"
+    ]
+    assert len(drawer_done) == 1
+    assert drawer_done[0]["payload"]["toast"]["variant"] == "success"
+    assert drawer_done[0]["payload"]["qr"] is not None
     flow.stop(ctx)
