@@ -20,6 +20,18 @@ from cooking_assistant.topics import UI_CMD_EXPORT_PDF, UI_CMD_NAV_HOME
 
 ExportDrawerPhase = Literal["configure", "exporting", "completed", "failed"]
 
+_EXPORT_VOICE_ALIASES: dict[str, str] = {
+    "export pdf": UI_CMD_EXPORT_PDF,
+    "share pdf": UI_CMD_EXPORT_PDF,
+    "open export": UI_CMD_EXPORT_PDF,
+}
+
+
+def export_drawer_voice_command_for_utterance(text: str) -> str | None:
+    """Map normalized export-drawer utterances to UI commands (export screen only)."""
+    normalized = " ".join(text.strip().lower().split())
+    return _EXPORT_VOICE_ALIASES.get(normalized)
+
 _CHANNEL_LABELS: dict[str, str] = {
     "lan_qr": "LAN QR",
     "email": "Email",

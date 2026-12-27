@@ -23,7 +23,8 @@ class AppDatabase:
 
     def get_connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = connect(self._db_path)
+            # Kiosk /api/command may drain the bus off the runner thread.
+            self._conn = connect(self._db_path, check_same_thread=False)
         return self._conn
 
     @contextmanager

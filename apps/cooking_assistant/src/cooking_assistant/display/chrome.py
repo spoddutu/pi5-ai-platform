@@ -7,18 +7,22 @@ from typing import Any
 from cooking_assistant.topics import (
     UI_CMD_EXPORT_PDF,
     UI_CMD_NAV_10_DAY,
+    UI_CMD_NAV_BROWSE,
+    UI_CMD_NAV_HEALTHY,
     UI_CMD_NAV_HOME,
+    UI_CMD_NAV_INSTANT,
+    UI_CMD_NAV_SAVED,
     UI_INTENT_DONE,
     UI_INTENT_HEY_CHEF,
 )
 
 _NAV_TABS: tuple[dict[str, str], ...] = (
     {"id": "home", "label": "Home", "command": UI_CMD_NAV_HOME},
-    {"id": "browse", "label": "Browse", "command": "nav_browse"},
-    {"id": "healthy", "label": "Healthy", "command": "nav_healthy"},
-    {"id": "instant", "label": "Instant", "command": "nav_instant"},
+    {"id": "browse", "label": "Browse", "command": UI_CMD_NAV_BROWSE},
+    {"id": "healthy", "label": "Healthy", "command": UI_CMD_NAV_HEALTHY},
+    {"id": "instant", "label": "Instant", "command": UI_CMD_NAV_INSTANT},
     {"id": "10_day", "label": "10-Day", "command": UI_CMD_NAV_10_DAY},
-    {"id": "saved", "label": "Saved", "command": "nav_saved"},
+    {"id": "saved", "label": "Saved", "command": UI_CMD_NAV_SAVED},
 )
 
 _TOUCH_CHROME: dict[str, Any] = {
@@ -33,6 +37,18 @@ def nav_tabs() -> list[dict[str, str]]:
 
 def touch_chrome() -> dict[str, Any]:
     return dict(_TOUCH_CHROME)
+
+
+def build_top_bar(*, state: str, profile_name: str | None) -> dict[str, Any]:
+    """Persistent top bar chrome (spec §10.1)."""
+    badge = state.upper().replace("_", " ")
+    if badge == "SESSION IDLE":
+        badge = "IDLE"
+    return {
+        "fsm_badge": badge,
+        "cooker_profile_label": profile_name or "Default Cook",
+        "nav_tabs": nav_tabs(),
+    }
 
 
 def bottom_dock(*, session_active: bool = False) -> dict[str, Any]:

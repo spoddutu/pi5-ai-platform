@@ -12,15 +12,20 @@ from pi5_core.state.store import SessionRecord
 
 from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.config import CookingAssistantConfig, SessionConfig
-from cooking_assistant.display.chrome import bottom_dock, nav_tabs, touch_chrome
+from cooking_assistant.catalog_service import PivotMode, SortMode
+from cooking_assistant.display.active_cook import build_active_cook_payload
+from cooking_assistant.display.discovery import build_discovery_payload
 from cooking_assistant.display.export_drawer import (
     build_export_completion_toast,
     build_export_drawer_payload,
     build_export_qr_view,
+    export_drawer_voice_command_for_utterance,
 )
+from cooking_assistant.display.hub import build_session_hub_payload
 from cooking_assistant.display.meal_planner import (
     build_grocery_rollup_payload,
     build_meal_planner_payload,
+    planner_voice_command_for_utterance,
 )
 from cooking_assistant.meal_plan_service import (
     MealPlanError,
@@ -47,13 +52,21 @@ from cooking_assistant.topics import (
     RECIPE_EXPORT_COMPLETED,
     RECIPE_EXPORT_FAILED,
     RECIPE_EXPORT_REQUESTED,
+    UI_CMD_DISCOVERY_PIVOT,
+    UI_CMD_DISCOVERY_SORT,
     UI_CMD_EXPORT_PDF,
+    UI_CMD_IMPORT_RECIPE,
     UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
     UI_CMD_MEAL_PLAN_REGENERATE,
     UI_CMD_MEAL_PLAN_SWAP,
     UI_CMD_MEAL_PLAN_UPDATE,
     UI_CMD_NAV_10_DAY,
+    UI_CMD_NAV_BROWSE,
+    UI_CMD_NAV_HEALTHY,
     UI_CMD_NAV_HOME,
+    UI_CMD_NAV_INSTANT,
+    UI_CMD_NAV_SAVED,
+    UI_CMD_RECIPE_PICK,
     UI_INTENT_DONE,
     UI_INTENT_HEY_CHEF,
 )
@@ -86,6 +99,12 @@ class CookingAssistantFlow(AppLifecycle):
         self._on_command_handler: Callable[[BusEvent], None] | None = None
         self._published_events: list[str] = []
         self._meal_plan_grid_ready = False
+        self._discovery_pivot: str = PivotMode.CUISINE_TO_CATEGORY.value
+        self._discovery_sort: str = SortMode.POPULARITY.value
+        self._discovery_view_mode: str = "browse"
+        self._active_recipe_id: int | None = None
+        self._active_step_index: int = 0
+        self._session_timers: list[dict[str, Any]] = []
 
     @property
     def session_config(self) -> SessionConfig:
@@ -170,8 +189,55 @@ class CookingAssistantFlow(AppLifecycle):
     def _handle_command_bus_event(self, ctx: AppContext, event: BusEvent) -> None:
         intent = _command_intent(event)
         if intent is None:
+            voice_intent = _voice_intent_from_payload(_command_payload(event), ctx)
+            if voice_intent is not None:
+                intent = voice_intent
+                payload = _command_payload(event)
+            else:
+                return
+        else:
+            payload = _command_payload(event)
+        if intent == "voice":
+            mapped = _voice_intent_from_payload(payload, ctx)
+            if mapped is None:
+                return
+            intent = mapped
+        if intent == UI_CMD_NAV_BROWSE:
+            self._discovery_view_mode = "browse"
+            self.show_discovery(ctx)
             return
-        payload = _command_payload(event)
+        if intent == UI_CMD_NAV_HEALTHY:
+            self._discovery_view_mode = "browse"
+            self.show_discovery(ctx, healthy_sort_active=True)
+            return
+        if intent == UI_CMD_NAV_INSTANT:
+            self._discovery_view_mode = "instant"
+            self.show_discovery(ctx, view_mode="instant")
+            return
+        if intent == UI_CMD_NAV_SAVED:
+            self._discovery_view_mode = "saved"
+            self.show_discovery(ctx, view_mode="saved")
+            return
+        if intent == UI_CMD_IMPORT_RECIPE:
+            self.show_hub(ctx, import_prompt=True)
+            return
+        if intent == UI_CMD_DISCOVERY_PIVOT:
+            pivot = payload.get("pivot")
+            if pivot:
+                self._discovery_pivot = str(pivot)
+            self.show_discovery(ctx)
+            return
+        if intent == UI_CMD_DISCOVERY_SORT:
+            sort = payload.get("sort")
+            if sort:
+                self._discovery_sort = str(sort)
+            self.show_discovery(ctx)
+            return
+        if intent == UI_CMD_RECIPE_PICK:
+            recipe_id = payload.get("recipe_id")
+            if recipe_id is not None:
+                self.show_active_cook(ctx, int(recipe_id))
+            return
         if intent == UI_CMD_NAV_10_DAY:
             self.show_meal_planner(ctx)
             return
@@ -222,23 +288,87 @@ class CookingAssistantFlow(AppLifecycle):
         state_machine.transition(target, context=context)
         logger.info("State transition: %s -> %s", previous, target)
 
-    def show_hub(self, ctx: AppContext) -> None:
+    def show_hub(self, ctx: AppContext, *, import_prompt: bool = False) -> None:
+        if ctx.state_machine.current_state != CookingAssistantState.SESSION_IDLE.value:
+            self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
         self.set_session_field(ctx, screen="session_hub")
+        session_active = (
+            self._hey_chef_controller is not None
+            and self._hey_chef_controller.session_active
+        )
+        conn = self._meal_plan_connection()
+        self._emit_display(
+            ctx,
+            kind="session_hub",
+            payload=build_session_hub_payload(
+                state=CookingAssistantState.SESSION_IDLE.value,
+                conn=conn,
+                session_active=session_active,
+                import_prompt=import_prompt,
+            ),
+        )
+
+    def show_discovery(
+        self,
+        ctx: AppContext,
+        *,
+        healthy_sort_active: bool = False,
+        view_mode: str | None = None,
+    ) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("discovery requested without app database")
+            return
+        mode = view_mode or self._discovery_view_mode
+        if ctx.state_machine.current_state != CookingAssistantState.DISCOVERY_NAV.value:
+            self.transition(ctx.state_machine, CookingAssistantState.DISCOVERY_NAV.value)
+        self.set_session_field(ctx, screen="discovery")
         session_active = (
             self._hey_chef_controller is not None
             and self._hey_chef_controller.session_active
         )
         self._emit_display(
             ctx,
-            kind="session_hub",
-            payload={
-                "state": CookingAssistantState.SESSION_IDLE.value,
-                "screen": "session_hub",
-                "cta": UI_INTENT_HEY_CHEF,
-                "nav_tabs": nav_tabs(),
-                "touch_chrome": touch_chrome(),
-                "bottom_dock": bottom_dock(session_active=session_active),
-            },
+            kind="discovery",
+            payload=build_discovery_payload(
+                conn,
+                state=CookingAssistantState.DISCOVERY_NAV.value,
+                pivot=self._discovery_pivot,
+                sort=self._discovery_sort,
+                healthy_sort_active=healthy_sort_active,
+                view_mode=mode,
+                session_active=session_active,
+            ),
+        )
+
+    def show_active_cook(self, ctx: AppContext, recipe_id: int) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("active cook requested without app database")
+            return
+        self._active_recipe_id = recipe_id
+        self._active_step_index = 0
+        current = ctx.state_machine.current_state
+        if current == CookingAssistantState.SESSION_IDLE.value:
+            self.transition(ctx.state_machine, CookingAssistantState.DISCOVERY_NAV.value)
+        if ctx.state_machine.current_state != CookingAssistantState.STEP_ACTIVE.value:
+            self.transition(ctx.state_machine, CookingAssistantState.STEP_ACTIVE.value)
+        self.set_session_field(ctx, screen="active_cook", active_recipe_id=recipe_id)
+        session_active = (
+            self._hey_chef_controller is not None
+            and self._hey_chef_controller.session_active
+        )
+        self._emit_display(
+            ctx,
+            kind="active_cook",
+            payload=build_active_cook_payload(
+                conn,
+                state=CookingAssistantState.STEP_ACTIVE.value,
+                recipe_id=recipe_id,
+                step_index=self._active_step_index,
+                timers=list(self._session_timers),
+                session_active=session_active,
+            ),
         )
 
     def show_export_drawer(self, ctx: AppContext, payload: dict[str, Any]) -> None:
@@ -627,6 +757,31 @@ class CookingAssistantFlow(AppLifecycle):
         hook = getattr(display, "show_cooking", None)
         if callable(hook):
             hook(kind=kind, payload=payload)
+
+
+def _voice_intent_from_payload(payload: dict[str, Any], ctx: AppContext) -> str | None:
+    utterance = payload.get("utterance") or payload.get("text")
+    if not isinstance(utterance, str):
+        return None
+    screen = payload.get("screen")
+    if not isinstance(screen, str):
+        record_screen = None
+        try:
+            record = ctx.store.get_or_create(
+                ctx.app_name,
+                ctx.session_id,
+                initial_state=CookingAssistantState.SESSION_IDLE.value,
+            )
+            raw = record.data.get("screen")
+            record_screen = str(raw) if isinstance(raw, str) else None
+        except Exception:
+            record_screen = None
+        screen = record_screen
+    if screen in ("meal_planner", "grocery_rollup"):
+        return planner_voice_command_for_utterance(utterance)
+    if screen == "export_drawer":
+        return export_drawer_voice_command_for_utterance(utterance)
+    return None
 
 
 def _command_intent(event: BusEvent) -> str | None:

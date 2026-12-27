@@ -21,6 +21,12 @@ from cooking_assistant.config import load_cooking_assistant_config
 from cooking_assistant.db import DEFAULT_DB_PATH, migrate
 from cooking_assistant.display import CookingDisplayBridge
 from cooking_assistant.flow import CookingAssistantFlow, publish_ui_intent
+from cooking_assistant.kiosk_server import (
+    DEFAULT_KIOSK_PORT,
+    CookingKioskServer,
+    KioskDisplayBridge,
+    KioskUiStore,
+)
 from cooking_assistant.reasoner import MockCookingReasoner
 from cooking_assistant.states import CookingAssistantState, cooking_assistant_transition_spec
 
@@ -117,6 +123,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Start one Hey Chef session at launch, then exit on teardown",
     )
     parser.add_argument(
+        "--kiosk",
+        action="store_true",
+        help="Serve Touch Display 2 kiosk UI over HTTP (static + /api/ui, /api/command)",
+    )
+    parser.add_argument(
+        "--kiosk-port",
+        type=int,
+        default=DEFAULT_KIOSK_PORT,
+        help="Kiosk HTTP port (default 8765)",
+    )
+    parser.add_argument(
+        "--kiosk-host",
+        default="127.0.0.1",
+        help="Kiosk HTTP bind address",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -144,7 +166,21 @@ def main(argv: list[str] | None = None) -> int:
         args.hardware,
         on_display_command=_on_display_command,
     )
-    bridge = CookingDisplayBridge(inner=adapters.display)
+    kiosk_store: KioskUiStore | None = None
+    kiosk_server: CookingKioskServer | None = None
+    if args.kiosk:
+        kiosk_store = KioskUiStore()
+
+        def _hardware_command_forward(command: str) -> None:
+            display_command_queue.put(command)
+
+        bridge = KioskDisplayBridge(
+            store=kiosk_store,
+            inner=adapters.display,
+            on_command=_hardware_command_forward,
+        )
+    else:
+        bridge = CookingDisplayBridge(inner=adapters.display)
     ctx = build_app_context(
         session_dir=args.session_dir,
         config_path=args.config,
@@ -154,6 +190,32 @@ def main(argv: list[str] | None = None) -> int:
         speech_input=adapters.local_speech_input,
         display=bridge,
     )
+    if args.kiosk:
+        assert kiosk_store is not None
+
+        def _on_kiosk_command(body: dict[str, object]) -> None:
+            intent_raw = body.get("intent") or body.get("command") or body.get("name")
+            if not isinstance(intent_raw, str) or not intent_raw.strip():
+                return
+            fields = {
+                k: v
+                for k, v in body.items()
+                if k not in ("intent", "command", "name")
+            }
+            publish_ui_intent(ctx, intent_raw.strip().lower(), **fields)
+            bus = ctx.bus
+            if isinstance(bus, InMemoryBus):
+                bus.drain()
+            if isinstance(bridge, KioskDisplayBridge):
+                bridge.forward_display_command(intent_raw.strip().lower())
+
+        kiosk_server = CookingKioskServer(
+            host=args.kiosk_host,
+            port=args.kiosk_port,
+            store=kiosk_store,
+            on_command=_on_kiosk_command,
+        )
+        kiosk_server.start()
     flow = CookingAssistantFlow(
         MockCookingReasoner(),
         config=config,
@@ -182,7 +244,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         lifecycle = flow
 
-    runner.run(ctx, lifecycle)
+    try:
+        runner.run(ctx, lifecycle)
+    finally:
+        if kiosk_server is not None:
+            kiosk_server.stop()
     return 0
 
 
