@@ -27,9 +27,21 @@ from cooking_assistant.reasoner import CookingReasoner, MockCookingReasoner
 from cooking_assistant.session_controller import HeyChefSessionController
 from cooking_assistant.session_ports import app_context_session_ports
 from cooking_assistant.states import CookingAssistantState
+from cooking_assistant.pdf_exporter import (
+    ExportChannelDenied,
+    ExportRequest,
+    ExportValidationError,
+    PdfSharingOverrides,
+    RecipeNotFoundError,
+    export_recipe_pdf,
+)
 from cooking_assistant.topics import (
     MEAL_PLAN_ROLLUP_READY,
     MEAL_PLAN_UPDATED,
+    RECIPE_EXPORT_COMPLETED,
+    RECIPE_EXPORT_FAILED,
+    RECIPE_EXPORT_REQUESTED,
+    UI_CMD_EXPORT_PDF,
     UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
     UI_CMD_MEAL_PLAN_REGENERATE,
     UI_CMD_MEAL_PLAN_SWAP,
@@ -168,6 +180,9 @@ class CookingAssistantFlow(AppLifecycle):
         ):
             self._handle_meal_plan_command(ctx, intent, payload)
             return
+        if intent == UI_CMD_EXPORT_PDF:
+            self._handle_export_pdf_command(ctx, payload)
+            return
         if intent == UI_INTENT_HEY_CHEF:
             if not self._flow_lock.acquire(blocking=False):
                 logger.debug("Ignoring hey_chef while flow is busy")
@@ -297,6 +312,98 @@ class CookingAssistantFlow(AppLifecycle):
                 ),
             )
 
+    def _handle_export_pdf_command(self, ctx: AppContext, payload: dict[str, Any]) -> None:
+        if ctx.state_machine.current_state != CookingAssistantState.SESSION_IDLE.value:
+            logger.warning(
+                "export_pdf ignored in state %s",
+                ctx.state_machine.current_state,
+            )
+            return
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("export_pdf ignored: no database")
+            return
+
+        recipe_id = payload.get("recipe_id")
+        if recipe_id is None:
+            logger.warning("export_pdf missing recipe_id")
+            return
+
+        servings_raw = payload.get("servings", 4)
+        channel = str(payload.get("channel", "lan_qr")).lower()
+        ui_confirmed = bool(payload.get("ui_confirmed", False))
+        overrides = _pdf_overrides_from_payload(payload)
+
+        request = ExportRequest(
+            recipe_id=int(recipe_id),
+            servings=float(servings_raw),
+            channel=channel,  # type: ignore[arg-type]
+            template=payload.get("template"),  # type: ignore[arg-type]
+            paper_size=payload.get("paper_size"),  # type: ignore[arg-type]
+            ui_confirmed=ui_confirmed,
+            pdf_overrides=overrides,
+            email_recipients=_email_recipients_from_payload(payload),
+        )
+
+        self.transition(ctx.state_machine, CookingAssistantState.EXPORTING_PDF.value)
+        self.publish(
+            ctx,
+            RECIPE_EXPORT_REQUESTED,
+            {
+                "recipe_id": request.recipe_id,
+                "servings": request.servings,
+                "channel": request.channel,
+                "template": request.template,
+            },
+        )
+
+        try:
+            result = export_recipe_pdf(conn, request, config=self._config)
+            completed_payload = {
+                "export_id": result.export_id,
+                "recipe_id": result.recipe_id,
+                "servings": result.servings,
+                "channel": result.channel,
+                "file_hash": result.file_hash,
+                "cache_hit": result.cache_hit,
+                "metadata": dict(result.metadata),
+            }
+            self.publish(ctx, RECIPE_EXPORT_COMPLETED, completed_payload)
+            self._emit_display(
+                ctx,
+                kind="export_pdf_receipt",
+                payload={
+                    "cache_hit": result.cache_hit,
+                    "file_hash": result.file_hash,
+                    "channel": result.channel,
+                    "metadata": dict(result.metadata),
+                },
+            )
+        except (ExportChannelDenied, ExportValidationError, RecipeNotFoundError) as exc:
+            logger.warning("recipe export failed: %s", exc)
+            self.publish(
+                ctx,
+                RECIPE_EXPORT_FAILED,
+                {
+                    "recipe_id": request.recipe_id,
+                    "channel": request.channel,
+                    "error": str(exc),
+                },
+            )
+        except Exception as exc:
+            logger.exception("recipe export error")
+            self.publish(
+                ctx,
+                RECIPE_EXPORT_FAILED,
+                {
+                    "recipe_id": request.recipe_id,
+                    "channel": request.channel,
+                    "error": str(exc),
+                },
+            )
+        finally:
+            self.transition(ctx.state_machine, CookingAssistantState.SESSION_IDLE.value)
+
     def _run_grocery_rollup(self, ctx: AppContext, conn: Any) -> None:
         display_payload = build_grocery_rollup_payload(
             conn,
@@ -410,6 +517,32 @@ def _require_day_slot(payload: dict[str, Any]) -> tuple[int, str]:
 _MEAL_PLAN_MUTABLE_FIELDS = frozenset(
     {"servings", "status", "healthy_only", "profile_id", "recipe_id"}
 )
+
+
+def _pdf_overrides_from_payload(payload: dict[str, Any]) -> PdfSharingOverrides | None:
+    nested = payload.get("overrides")
+    source = nested if isinstance(nested, dict) else payload
+    fields = {}
+    if "include_nutrition_estimates" in source:
+        fields["include_nutrition_estimates"] = bool(source["include_nutrition_estimates"])
+    if "redact_profile_names" in source:
+        fields["redact_profile_names"] = bool(source["redact_profile_names"])
+    if "redact_cook_history" in source:
+        fields["redact_cook_history"] = bool(source["redact_cook_history"])
+    if not fields:
+        return None
+    return PdfSharingOverrides(**fields)
+
+
+def _email_recipients_from_payload(payload: dict[str, Any]) -> tuple[str, ...]:
+    raw = payload.get("email_recipients")
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,)
+    if isinstance(raw, list):
+        return tuple(str(item) for item in raw)
+    return ()
 
 
 def _meal_plan_update_fields(payload: dict[str, Any]) -> dict[str, Any]:

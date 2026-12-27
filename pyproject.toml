@@ -31,6 +31,9 @@ cooking-ingest = [
     "beautifulsoup4>=4.12,<5",
     "youtube-transcript-api>=0.6,<1",
 ]
+cooking-pdf = [
+    "reportlab>=4.0,<5",
+]
 pi5 = [
     "numpy>=1.26",
     "pillow>=10.0",
