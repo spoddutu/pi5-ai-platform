@@ -11,13 +11,9 @@ from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.flow import CookingAssistantFlow, publish_ui_intent
 from cooking_assistant.meal_plan_service import ensure_plan_grid, swap_slot, update_slot
 from cooking_assistant.topics import MEAL_PLAN_ROLLUP_READY, MEAL_PLAN_UPDATED
-from tests.apps.cooking_assistant.conftest import seed_catalog
-from tests.apps.cooking_assistant.test_cooking_flow import (
-    CookingTestDisplay,
-    _flow,
-    _make_context,
-)
-from tests.apps.cooking_assistant.test_meal_plan_service import _seed_plan
+from fixtures import seed_catalog
+from test_cooking_flow import CookingTestDisplay, _flow, _make_context
+from test_meal_plan_service import _seed_plan
 
 
 def _meal_plan_db(tmp_path: Path) -> AppDatabase:
