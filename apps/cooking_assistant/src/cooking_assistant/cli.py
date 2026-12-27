@@ -16,7 +16,9 @@ from pi5_core.runtime.bus import InMemoryEventBus as InMemoryBus
 from pi5_core.state import InMemoryFlowStateMachine, JsonFileSessionStore
 from pi5_core.vision.camera import CameraService
 
+from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.config import load_cooking_assistant_config
+from cooking_assistant.db import DEFAULT_DB_PATH, migrate
 from cooking_assistant.display import CookingDisplayBridge
 from cooking_assistant.flow import CookingAssistantFlow, publish_ui_intent
 from cooking_assistant.reasoner import MockCookingReasoner
@@ -98,6 +100,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to config/cooking_assistant.yaml",
     )
     parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="SQLite catalog and meal-plan database path",
+    )
+    parser.add_argument(
         "--hardware",
         choices=("mock", "pi5"),
         default="mock",
@@ -125,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("cooking_assistant").setLevel(log_level)
 
     config = load_cooking_assistant_config(args.config)
+    migrate(db_path=args.db_path)
+    app_db = AppDatabase(args.db_path)
     display_command_queue: Queue[str] = Queue()
 
     def _on_display_command(command: str) -> None:
@@ -148,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         MockCookingReasoner(),
         config=config,
         display_command_queue=display_command_queue,
+        app_db=app_db,
     )
     runner = SingleAppRunner(args.lock_file)
 
@@ -166,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             MockCookingReasoner(),
             config=config,
             display_command_queue=display_command_queue,
+            app_db=app_db,
         )
     else:
         lifecycle = flow

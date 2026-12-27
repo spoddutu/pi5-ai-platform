@@ -26,3 +26,11 @@ RECIPE_EXPORT_FAILED = "recipe.export.failed"
 # Internal UI → coordinator intents (not spec product topics).
 UI_INTENT_HEY_CHEF = "hey_chef"
 UI_INTENT_DONE = "done"
+
+# Meal planner / hub navigation (touch or voice via TOPIC_COMMAND).
+UI_CMD_NAV_10_DAY = "nav_10_day"
+UI_CMD_NAV_HOME = "nav_home"
+UI_CMD_MEAL_PLAN_UPDATE = "meal_plan_update"
+UI_CMD_MEAL_PLAN_SWAP = "meal_plan_swap"
+UI_CMD_MEAL_PLAN_REGENERATE = "meal_plan_regenerate"
+UI_CMD_MEAL_PLAN_GROCERY_ROLLUP = "meal_plan_grocery_rollup"

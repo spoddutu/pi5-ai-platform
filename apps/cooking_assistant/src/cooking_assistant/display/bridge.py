@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
-
-from typing import Sequence
+from typing import Any, Sequence
 
 from pi5_core.display.adapter import DisplayAdapter, PoseGroupDisplay, QrShareView, XMarkView
 

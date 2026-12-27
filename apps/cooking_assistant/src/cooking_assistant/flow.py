@@ -10,12 +10,35 @@ from pi5_core.runtime.bus import BusEvent, TOPIC_COMMAND
 from pi5_core.runtime.runner import AppContext, AppLifecycle
 from pi5_core.state.store import SessionRecord
 
+from cooking_assistant.app_db import AppDatabase
 from cooking_assistant.config import CookingAssistantConfig, SessionConfig
+from cooking_assistant.display.meal_planner import (
+    build_grocery_rollup_payload,
+    build_meal_planner_payload,
+)
+from cooking_assistant.meal_plan_service import (
+    MealPlanError,
+    ensure_plan_grid,
+    regenerate_slot,
+    swap_slot,
+    update_slot,
+)
 from cooking_assistant.reasoner import CookingReasoner, MockCookingReasoner
 from cooking_assistant.session_controller import HeyChefSessionController
 from cooking_assistant.session_ports import app_context_session_ports
 from cooking_assistant.states import CookingAssistantState
-from cooking_assistant.topics import UI_INTENT_DONE, UI_INTENT_HEY_CHEF
+from cooking_assistant.topics import (
+    MEAL_PLAN_ROLLUP_READY,
+    MEAL_PLAN_UPDATED,
+    UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
+    UI_CMD_MEAL_PLAN_REGENERATE,
+    UI_CMD_MEAL_PLAN_SWAP,
+    UI_CMD_MEAL_PLAN_UPDATE,
+    UI_CMD_NAV_10_DAY,
+    UI_CMD_NAV_HOME,
+    UI_INTENT_DONE,
+    UI_INTENT_HEY_CHEF,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,17 +54,20 @@ class CookingAssistantFlow(AppLifecycle):
         display_command_queue: Any | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         hey_chef_controller: HeyChefSessionController | None = None,
+        app_db: AppDatabase | None = None,
     ) -> None:
         self._reasoner = reasoner or MockCookingReasoner()
         self._config = config or CookingAssistantConfig.defaults()
         self._display_command_queue = display_command_queue
         self._sleep_fn = sleep_fn or time.sleep
         self._hey_chef_controller = hey_chef_controller
+        self._app_db = app_db
 
         self._coordinator: AudioCoordinator | None = None
         self._flow_lock = threading.Lock()
         self._on_command_handler: Callable[[BusEvent], None] | None = None
         self._published_events: list[str] = []
+        self._meal_plan_grid_ready = False
 
     @property
     def session_config(self) -> SessionConfig:
@@ -120,10 +146,27 @@ class CookingAssistantFlow(AppLifecycle):
                 updated_at=record.updated_at,
             )
         )
+        if self._app_db is not None:
+            self._app_db.close()
 
     def _handle_command_bus_event(self, ctx: AppContext, event: BusEvent) -> None:
         intent = _command_intent(event)
         if intent is None:
+            return
+        payload = _command_payload(event)
+        if intent == UI_CMD_NAV_10_DAY:
+            self.show_meal_planner(ctx)
+            return
+        if intent == UI_CMD_NAV_HOME:
+            self.show_hub(ctx)
+            return
+        if intent in (
+            UI_CMD_MEAL_PLAN_UPDATE,
+            UI_CMD_MEAL_PLAN_SWAP,
+            UI_CMD_MEAL_PLAN_REGENERATE,
+            UI_CMD_MEAL_PLAN_GROCERY_ROLLUP,
+        ):
+            self._handle_meal_plan_command(ctx, intent, payload)
             return
         if intent == UI_INTENT_HEY_CHEF:
             if not self._flow_lock.acquire(blocking=False):
@@ -155,14 +198,140 @@ class CookingAssistantFlow(AppLifecycle):
         logger.info("State transition: %s -> %s", previous, target)
 
     def show_hub(self, ctx: AppContext) -> None:
+        self.set_session_field(ctx, screen="session_hub")
         self._emit_display(
             ctx,
             kind="session_hub",
             payload={
                 "state": CookingAssistantState.SESSION_IDLE.value,
+                "screen": "session_hub",
                 "cta": UI_INTENT_HEY_CHEF,
             },
         )
+
+    def show_meal_planner(self, ctx: AppContext) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("meal planner requested without app database")
+            return
+        self._bootstrap_meal_plan_grid(conn)
+        self.set_session_field(ctx, screen="meal_planner")
+        state = ctx.state_machine.current_state
+        self._emit_display(
+            ctx,
+            kind="meal_planner",
+            payload=build_meal_planner_payload(conn, state=state),
+        )
+
+    def _handle_meal_plan_command(
+        self,
+        ctx: AppContext,
+        intent: str,
+        payload: dict[str, Any],
+    ) -> None:
+        conn = self._meal_plan_connection()
+        if conn is None:
+            logger.warning("meal plan command %s ignored: no database", intent)
+            return
+        self._bootstrap_meal_plan_grid(conn)
+        try:
+            if intent == UI_CMD_MEAL_PLAN_GROCERY_ROLLUP:
+                self._run_grocery_rollup(ctx, conn)
+                return
+            day_index, slot = _require_day_slot(payload)
+            if intent == UI_CMD_MEAL_PLAN_UPDATE:
+                fields = _meal_plan_update_fields(payload)
+                updated = update_slot(conn, day_index, slot, **fields)
+                self._after_slot_mutation(ctx, conn, day_index, slot, updated)
+                return
+            if intent == UI_CMD_MEAL_PLAN_SWAP:
+                recipe_id = payload.get("recipe_id")
+                if recipe_id is None:
+                    raise MealPlanError("recipe_id required")
+                servings = payload.get("servings")
+                updated = swap_slot(
+                    conn,
+                    day_index,
+                    slot,
+                    int(recipe_id),
+                    servings=float(servings) if servings is not None else None,
+                )
+                self._after_slot_mutation(ctx, conn, day_index, slot, updated)
+                return
+            if intent == UI_CMD_MEAL_PLAN_REGENERATE:
+                updated = regenerate_slot(conn, day_index, slot)
+                self._after_slot_mutation(ctx, conn, day_index, slot, updated)
+        except MealPlanError as exc:
+            logger.warning("meal plan command failed: %s", exc)
+
+    def _after_slot_mutation(
+        self,
+        ctx: AppContext,
+        conn: Any,
+        day_index: int,
+        slot: str,
+        updated: Any,
+    ) -> None:
+        self.publish(
+            ctx,
+            MEAL_PLAN_UPDATED,
+            {
+                "day_index": day_index,
+                "slot": slot,
+                "recipe_id": updated.recipe_id,
+                "servings": updated.servings,
+                "profile_id": updated.profile_id,
+                "healthy_only": updated.healthy_only,
+                "status": updated.status,
+            },
+        )
+        if self._current_screen(ctx) == "meal_planner":
+            self.show_meal_planner(ctx)
+        else:
+            self._emit_display(
+                ctx,
+                kind="meal_planner",
+                payload=build_meal_planner_payload(
+                    conn,
+                    state=ctx.state_machine.current_state,
+                ),
+            )
+
+    def _run_grocery_rollup(self, ctx: AppContext, conn: Any) -> None:
+        display_payload = build_grocery_rollup_payload(
+            conn,
+            state=ctx.state_machine.current_state,
+        )
+        self.publish(
+            ctx,
+            MEAL_PLAN_ROLLUP_READY,
+            {
+                "grocery": display_payload["grocery"],
+                "macro": display_payload["macro"],
+                "disclaimer": display_payload["disclaimer"],
+            },
+        )
+        self.set_session_field(ctx, screen="grocery_rollup")
+        self._emit_display(ctx, kind="grocery_rollup", payload=display_payload)
+
+    def _meal_plan_connection(self) -> Any | None:
+        if self._app_db is None:
+            return None
+        return self._app_db.get_connection()
+
+    def _bootstrap_meal_plan_grid(self, conn: Any) -> None:
+        if not self._meal_plan_grid_ready:
+            ensure_plan_grid(conn)
+            self._meal_plan_grid_ready = True
+
+    def _current_screen(self, ctx: AppContext) -> str | None:
+        record = ctx.store.get_or_create(
+            ctx.app_name,
+            ctx.session_id,
+            initial_state=CookingAssistantState.SESSION_IDLE.value,
+        )
+        raw = record.data.get("screen")
+        return str(raw) if isinstance(raw, str) else None
 
     def show_state(self, ctx: AppContext, *, transcript: str | None = None) -> None:
         payload: dict[str, Any] = {"state": ctx.state_machine.current_state}
@@ -223,11 +392,44 @@ def _command_intent(event: BusEvent) -> str | None:
     return None
 
 
-def publish_ui_intent(ctx: AppContext, intent: str) -> None:
+def _command_payload(event: BusEvent) -> dict[str, Any]:
+    payload = event.payload
+    if isinstance(payload, dict):
+        return dict(payload)
+    return {}
+
+
+def _require_day_slot(payload: dict[str, Any]) -> tuple[int, str]:
+    raw_day = payload.get("day_index")
+    slot = payload.get("slot")
+    if raw_day is None or slot is None:
+        raise MealPlanError("day_index and slot required")
+    return int(raw_day), str(slot)
+
+
+_MEAL_PLAN_MUTABLE_FIELDS = frozenset(
+    {"servings", "status", "healthy_only", "profile_id", "recipe_id"}
+)
+
+
+def _meal_plan_update_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    nested = payload.get("fields")
+    if isinstance(nested, dict):
+        source = nested
+    else:
+        source = payload
+    fields = {
+        key: source[key]
+        for key in _MEAL_PLAN_MUTABLE_FIELDS
+        if key in source
+    }
+    if not fields:
+        raise MealPlanError("no meal plan fields to update")
+    return fields
+
+
+def publish_ui_intent(ctx: AppContext, intent: str, **fields: Any) -> None:
     """Helper for CLI/UI layers to route touch intents through the EventBus."""
-    ctx.bus.publish(
-        BusEvent(
-            topic=TOPIC_COMMAND,
-            payload={"intent": intent, "session_id": ctx.session_id},
-        )
-    )
+    payload: dict[str, Any] = {"intent": intent, "session_id": ctx.session_id}
+    payload.update(fields)
+    ctx.bus.publish(BusEvent(topic=TOPIC_COMMAND, payload=payload))
